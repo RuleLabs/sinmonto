@@ -365,10 +365,6 @@ assert decision.trace.rule_traces[0].matched is True
 | Besoin | Fichier |
 |--------|---------|
 | Contribuer au noyau | `AGENTS.md`, `CLAUDE.md` |
-| Pourquoi ces choix d’archi | `docs/constitution-finale.md` |
-| Spec technique du noyau | `docs/constitution-noyau.md` |
-| Ce qui n’est pas encore bâti | `docs/roadmap-vision.md` |
-| Historique des bugs d’intégration | `docs/journal-integration.md` |
 | Exemple exécutable du dépôt | `examples/end_to_end.py` |
 
 ---

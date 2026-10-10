@@ -2,8 +2,6 @@
 
 Instructions pour toute IA (Claude Code, Cursor, Copilot, ou autre) travaillant sur ce dépôt. Lis ceci avant de toucher au code.
 
-**`CLAUDE.md` est un lien symbolique vers ce fichier** (`CLAUDE.md -> AGENTS.md`), pas une copie — un seul contenu, deux points d'entrée. **Ne jamais éditer via `sed -i`, `> CLAUDE.md` ou tout outil qui réécrit en remplaçant le fichier à ce chemin** : ces outils font typiquement écriture-dans-un-temp-puis-rename, ce qui remplace le lien lui-même par un fichier indépendant — le symlink casse silencieusement, `CLAUDE.md` et `AGENTS.md` divergent sans erreur visible. Éditer `AGENTS.md` directement, ou un outil d'édition qui ouvre le chemin en écriture plutôt que de le remplacer (`str_replace`, la plupart des éditeurs). Trouvé deux fois en pratique : `zip -qr` sans `-y` remplaçait le lien par une copie du fichier cible à l'empaquetage (2026-08) ; `sed -i` sur le chemin `CLAUDE.md` le remplaçait par un fichier indépendant à l'édition (2026-09) — voir `journal-integration.md` pour le détail des deux.
-
 **Ce fichier est pour modifier `sinmonto` lui-même.** Si tu dois juste *utiliser* la bibliothèque dans un autre projet (écrire des règles, appeler `evaluate()`...), lis [`UTILISATION.md`](./UTILISATION.md) à la place — plus court, orienté API, pas gouvernance du dépôt.
 
 ## Ce projet en une phrase

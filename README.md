@@ -64,28 +64,19 @@ A second signal for `usr_99` automatically picks up the context from the first �
 
 ## Cross-review status (2026-08 – 2026-09)
 
-The repo went through a multi-AI code cross-review (ChatGPT, Grok, DeepSeek, Kimi, Qwen, Meta AI). Six silent bugs — the ones that betrayed the explainability/determinism promise rather than simple documented gaps — were fixed before this preview: deep-copied context, real rule atomicity (snapshot/restore, including direct `ctx` mutation), `Signal.entity_id`/condition-operator/action-return validation, defensive payload copying, chained `causality`. A second pass (rc2 → rc3), on the actual repo this time rather than a zip, fixed three additional points: deep (not just shallow) copying on `Fact.payload`/`Effect.payload`, clarifying that bit-for-bit determinism excludes `trace_id`, and a packaging issue on `CLAUDE.md`. A third pass (rc3 → rc4, 2026-09) closed the last item deferred from the initial preview: derived-signal cascading (`EvaluationResult.derived_signals`) is now processed by an internal FIFO queue inside `evaluate()`, with `max_derived_depth` actually enforced and causality chained across hops — synthesized from independent reports by Kimi, ChatGPT, Grok, Gemini and Qwen, including two contract deviations caught by replaying each report's code against the already-locked spec rather than taking any one at face value. Full bug-by-bug detail: [`journal-integration.md`](./docs/journal-integration.md) *(French)*.
+The repo went through a multi-AI code cross-review (ChatGPT, Grok, DeepSeek, Kimi, Qwen, Meta AI). Six silent bugs — the ones that betrayed the explainability/determinism promise rather than simple documented gaps — were fixed before this preview: deep-copied context, real rule atomicity (snapshot/restore, including direct `ctx` mutation), `Signal.entity_id`/condition-operator/action-return validation, defensive payload copying, chained `causality`. A second pass (rc2 → rc3), on the actual repo this time rather than a zip, fixed three additional points: deep (not just shallow) copying on `Fact.payload`/`Effect.payload`, clarifying that bit-for-bit determinism excludes `trace_id`, and a packaging issue on `CLAUDE.md`. A third pass (rc3 → rc4, 2026-09) closed the last item deferred from the initial preview: derived-signal cascading (`EvaluationResult.derived_signals`) is now processed by an internal FIFO queue inside `evaluate()`, with `max_derived_depth` actually enforced and causality chained across hops — synthesized from independent reports by Kimi, ChatGPT, Grok, Gemini and Qwen, including two contract deviations caught by replaying each report's code against the already-locked spec rather than taking any one at face value.
 
 ## Known limitations (v0.1.0-preview) — assumed, not bugs
 
 - `RuleTrace.duration_ms` is always `Decimal("0")` — no real execution-time measurement yet.
 - Nested AND chains aren't flattened in the trace — cosmetic, the logic and short-circuiting remain correct.
 - No retention policy on `InMemoryContextStore`/`InMemoryFactStore` — in-memory stores meant for tests/demos/prototypes, not long-running production without a dedicated adapter.
-- No time windows, state transitions (FSM), or `engine.replay()` yet — see [`roadmap-vision.md`](./docs/roadmap-vision.md) *(French)*.
+- No time windows, state transitions (FSM), or `engine.replay()` yet.
 - `Fact.payload`/`Effect.payload`/`FrozenContext.values` are protected by deep copy at construction (an external mutation no longer affects them) and read-only `MappingProxyType` at the top level — but `MappingProxyType` only protects that top level: mutating a nested value *through* the proxy (`obj.payload["nested"]["x"] = ...`) is still possible. Not a security hole (an external caller can no longer do anything from their own reference), but not a recursive deep-freeze either.
 
 ## Using sinmonto with the help of an AI
 
 [`UTILISATION.md`](./UTILISATION.md) *(French)* — a contributor who *uses* sinmonto (rather than modifying its core) should start there, human or AI. It avoids guessing the API — a real problem: several AIs without repo access invented plausible but fictional class names while working on this project. To contribute to the core itself, see [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`AGENTS.md`](./AGENTS.md) instead.
-
-## Architecture and governance
-
-This project is built with strict documentation discipline, in cross-review with several AIs. Currently French-only — these are process documents, not usage documentation:
-
-- [`constitution-finale.md`](./docs/constitution-finale.md) — locked architectural principles, stable across every version.
-- [`constitution-noyau.md`](./docs/constitution-noyau.md) — full technical specification of what the core builds.
-- [`journal-integration.md`](./docs/journal-integration.md) — honest history: what was tried, the bugs found, how they were fixed.
-- [`roadmap-vision.md`](./docs/roadmap-vision.md) — what isn't built yet, and why now isn't the time.
 
 ## License
 

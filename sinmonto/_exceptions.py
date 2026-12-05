@@ -11,50 +11,47 @@ from uuid import UUID
 
 
 class EngineError(Exception):
-    """Base de toutes les exceptions du moteur."""
+    """Base class of all engine exceptions."""
 
 
 class EngineConfigurationError(EngineError):
-    """Erreurs détectées à compile() ou add_rule() — fail loud, systématique."""
+    """Errors detected by compile() or add_rule(): always raised (fail loud)."""
 
 
 class EngineNotCompiledError(EngineConfigurationError):
-    """Tentative d'évaluer avant que compile() ait été appelé."""
+    """Attempt to evaluate before compile() was called."""
 
 
 class EngineAlreadyCompiledError(EngineConfigurationError):
-    """Tentative de modifier la configuration après compile()."""
+    """Attempt to change the configuration after compile()."""
 
 
 class DuplicateRuleError(EngineConfigurationError):
-    """Une règle avec ce rule_id est déjà enregistrée."""
+    """A rule with this rule_id is already registered."""
 
 
 class InvalidConditionError(EngineConfigurationError):
-    """Condition invalide détectée à la compilation."""
+    """Invalid condition, detected when it is built or when its rule is registered."""
 
 
 class InvalidEffectError(EngineConfigurationError):
-    """Effet ou retour d'action mal formé.
+    """Malformed effect or action result.
 
-    Réservée à l'origine pour une validation statique à l'enregistrement
-    d'une règle (jamais implémentée — la forme d'un retour d'action ne se
-    connaît qu'en l'exécutant). Activée en v0.1.0-preview pour le cas
-    réel : Rule.evaluate() la lève quand une action retourne un type non
-    reconnu (ni None, Effect, Signal, dict, ni liste/tuple de ceux-ci).
-    Levée à l'intérieur d'evaluate() → capturée par le moteur comme
-    n'importe quelle exception de règle, gouvernée par rule_error_policy
-    (voir EngineRuntimeError/RuleEvaluationError). Trouvé en revue croisée
-    (ChatGPT, Qwen) — 2026-08.
+    Raised by Rule.evaluate() when an action returns an unrecognized type
+    (neither None, Effect, Signal, dict, nor a list/tuple of these). It is
+    raised inside evaluate(), so the engine handles it like any other rule
+    exception, according to rule_error_policy (see EngineRuntimeError and
+    RuleEvaluationError).
     """
 
 
 class EngineRuntimeError(EngineError):
-    """Erreurs pendant evaluate() — comportement gouverné par rule_error_policy."""
+    """Errors during evaluate(). Rule errors follow rule_error_policy;
+    StaleContextError (raised by save()) does not."""
 
 
 class RuleEvaluationError(EngineRuntimeError):
-    """Encapsule une exception levée dans le evaluate() d'une règle."""
+    """Wraps an exception raised inside a rule's evaluate()."""
 
     def __init__(self, rule_id: str, original: Exception, signal_id: UUID) -> None:
         self.rule_id = rule_id
@@ -64,19 +61,17 @@ class RuleEvaluationError(EngineRuntimeError):
 
 
 class ContextCorruptionError(EngineRuntimeError):
-    """Un commit() a produit un état incohérent."""
+    """A commit() produced an inconsistent state."""
 
 
 class MaxDerivedDepthExceededError(EngineRuntimeError):
-    """Un signal dérivé dépasserait max_derived_depth (rule_error_policy="fail_loud" uniquement).
+    """A derived signal would exceed max_derived_depth (rule_error_policy="fail_loud" only).
 
-    Sous rule_error_policy="continue"/"fail_fast", ce dépassement n'est
-    jamais levé : le signal dérivé en cause est abandonné, tracé
-    explicitement (rule_id="__max_derived_depth__") et Decision.has_errors
-    passe à True — cohérent avec la façon dont une règle qui plante est
-    déjà traitée (comportement gouverné par rule_error_policy). Seul
-    "fail_loud" fait remonter cette exception à l'appelant, comme pour
-    RuleEvaluationError.
+    Under rule_error_policy="continue" or "fail_fast", this is never raised:
+    the derived signal is dropped, traced explicitly
+    (rule_id="__max_derived_depth__"), and Decision.has_errors becomes True,
+    the same way a failing rule is handled. Only "fail_loud" raises this
+    exception to the caller, as with RuleEvaluationError.
     """
 
     def __init__(self, signal_id: UUID, depth: int, max_depth: int) -> None:
@@ -84,20 +79,43 @@ class MaxDerivedDepthExceededError(EngineRuntimeError):
         self.depth = depth
         self.max_depth = max_depth
         super().__init__(
-            f"Signal dérivé {signal_id} au hop {depth} dépasse "
+            f"Derived signal {signal_id} at hop {depth} exceeds "
             f"max_derived_depth={max_depth}"
         )
 
 
+class StaleContextError(EngineRuntimeError):
+    """save() of a FrozenContext whose version is not strictly greater than
+    the stored one: a concurrent update happened.
+
+    Raised by the store, outside the rule loop: it always reaches the caller
+    of evaluate(), whatever rule_error_policy is."""
+
+    def __init__(self, entity_id: str, stored_version: int, received_version: int) -> None:
+        self.entity_id = entity_id
+        self.stored_version = stored_version
+        self.received_version = received_version
+        super().__init__(
+            f"Stale context for entity {entity_id!r}: received version "
+            f"{received_version} <= stored version {stored_version}"
+        )
+
+
 class ClockError(EngineRuntimeError):
-    """Temps injecté invalide ou non monotone."""
+    """Invalid or non-monotonic injected time.
+
+    Raised by evaluate() before a context is saved: Clock.now() must return a
+    finite Decimal that does not go back in time compared with the entity's
+    last saved context. Nothing is saved for the rejected hop. Like
+    StaleContextError, it reaches the caller whatever rule_error_policy is.
+    """
 
 
 class BackendError(EngineError):
-    """Erreurs des adaptateurs de persistance (StateBackend).
+    """Errors raised by persistence adapters (ContextStore, FactStore).
 
-    Défini ici pour que le contrat existe, mais les implémentations concrètes
-    vivent hors du cœur (adaptateurs séparés).
+    Defined in the core so that the contract exists; concrete
+    implementations live outside the core, in separate adapters.
     """
 
 

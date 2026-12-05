@@ -1,0 +1,204 @@
+"""Tests C2 à C5 du Release Gate 0.1.0 : gel profond et sérialisation.
+
+Un test par chemin de mutation (gate v4, C2 à C4) : toute mutation à travers
+`FrozenContext.values`, `Fact.payload`, `Effect.payload` ou
+`ConditionTrace.actual_value` lève TypeError, et la valeur stockée reste
+intacte. Voir release-gates/0.1.0.md (C2, C3, C4, C5).
+"""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+import json
+import pickle
+import uuid
+from decimal import Decimal
+
+from sinmonto import DecisionEngine, Effect, Fact, Field, ManualClock, Rule, Signal
+from sinmonto._context import FrozenContext
+from sinmonto._core import _EngineJSONEncoder
+
+TS = Decimal("1")
+_n = [0]
+
+
+def _nid() -> uuid.UUID:
+    _n[0] += 1
+    return uuid.UUID(int=_n[0])
+
+
+def _raises_type_error(fn) -> bool:
+    try:
+        fn()
+    except TypeError:
+        return True
+    return False
+
+
+def _engine_with(action, condition=None) -> DecisionEngine:
+    engine = DecisionEngine(clock=ManualClock(TS))
+    engine.add_rule(Rule("r", condition=condition or Field("k") != None, action=action))  # noqa: E711
+    engine.compile()
+    return engine
+
+
+def _signal(payload: dict, entity: str = "e1") -> Signal:
+    fact = Fact(_nid(), entity, "t", payload, TS)
+    return Signal(_nid(), fact, "t", TS)
+
+
+# --- C2 : FrozenContext.values -------------------------------------------
+
+def test_c2_values_nested_mutation_raises() -> None:
+    engine = _engine_with(lambda ctx, f: {"liste": [1, 2], "d": {"a": [1]}})
+    engine.evaluate(_signal({"k": 1}))
+    values = engine._context_store.get_latest("e1").values
+    assert _raises_type_error(lambda: values["liste"].append(9))
+    assert _raises_type_error(lambda: values["d"]["a"].append(9))
+
+    def write_top_level() -> None:
+        values["x"] = 1
+
+    assert _raises_type_error(write_top_level)
+    assert list(values["liste"]) == [1, 2] and list(values["d"]["a"]) == [1]
+    assert "x" not in values
+
+
+def test_c2_manual_frozencontext_is_isolated() -> None:
+    caller_dict = {"a": [1]}
+    frozen = FrozenContext("e", 1, caller_dict, (), TS)
+    caller_dict["a"].append(2)
+    caller_dict["z"] = 1
+    assert list(frozen.values["a"]) == [1] and "z" not in frozen.values
+    assert _raises_type_error(lambda: frozen.values["a"].append(3))
+
+
+def test_c2_types_and_equality_preserved() -> None:
+    engine = _engine_with(lambda ctx, f: {"liste": [1, 2], "d": {"a": [1]}, "t": (1, 2)})
+    engine.evaluate(_signal({"k": 1}))
+    values = engine._context_store.get_latest("e1").values
+    assert isinstance(values["liste"], list) and values["liste"] == [1, 2]
+    assert isinstance(values["d"], dict) and values["d"] == {"a": [1]}
+    assert values["t"] == (1, 2)
+
+
+def test_c2_thaw_restores_types_across_hops() -> None:
+    seen: dict = {}
+
+    def seed(ctx, f):
+        return {"liste": [1, 2], "t": (1, [2, 3]), "s": {1, 2}, "fs": frozenset({3}),
+                "d": {"a": [1]}}
+
+    def grab(ctx, f):
+        seen["types"] = {k: type(ctx.get(k)).__name__ for k in ("liste", "t", "s", "fs", "d")}
+        seen["in_tuple"] = type(ctx.get("t")[1]).__name__
+        ctx.get("liste").append(3)
+        ctx.get("d")["a"].append(2)
+        return {"liste": ctx.get("liste")}
+
+    engine = DecisionEngine(clock=ManualClock(TS))
+    engine.add_rule(Rule("seed", priority=10, condition=Field("go") == 1, action=seed))
+    engine.add_rule(Rule("grab", priority=5, condition=Field("go") == 2, action=grab))
+    engine.compile()
+    engine.evaluate(_signal({"go": 1}, "u"))
+    before = engine._context_store.get_latest("u")
+    engine.evaluate(_signal({"go": 2}, "u"))
+    after = engine._context_store.get_latest("u")
+    assert seen["types"] == {"liste": "list", "t": "tuple", "s": "set",
+                             "fs": "frozenset", "d": "dict"}
+    assert seen["in_tuple"] == "list"
+    assert list(after.values["liste"]) == [1, 2, 3] and dict(after.values["d"]) == {"a": [1, 2]}
+    # le contexte précédent n'a pas été touché par la mutation du hop suivant
+    assert list(before.values["liste"]) == [1, 2] and dict(before.values["d"]) == {"a": [1]}
+
+
+# --- C3 : Fact.payload, Effect.payload -----------------------------------
+
+def test_c3_fact_payload_nested_mutation_raises() -> None:
+    fact = Fact(_nid(), "e", "t", {"k": [1, 2], "d": {"x": [1]}}, TS)
+    assert _raises_type_error(lambda: fact.payload["k"].append(9))
+    assert _raises_type_error(lambda: fact.payload["d"]["x"].append(9))
+
+    def write_top_level() -> None:
+        fact.payload["z"] = 1
+
+    assert _raises_type_error(write_top_level)
+    assert fact.payload["k"] == [1, 2] and fact.payload["d"] == {"x": [1]}
+    assert "z" not in fact.payload
+
+
+def test_c3_effect_payload_nested_mutation_raises() -> None:
+    effect = Effect("t", {"k": [1]}, "r")
+    assert _raises_type_error(lambda: effect.payload["k"].append(7))
+    assert effect.payload["k"] == [1]
+
+
+def test_c3_input_payload_stays_a_free_dict() -> None:
+    # décision 9 : le payload de l'appelant reste un dict libre, copié à la
+    # construction ; le Fact ne partage rien avec lui.
+    source = {"k": [1, 2]}
+    fact = Fact(_nid(), "e", "t", source, TS)
+    source["k"].append(3)
+    source["autre"] = True
+    assert fact.payload["k"] == [1, 2] and "autre" not in fact.payload
+    assert source["k"] == [1, 2, 3]
+
+
+def test_c2_opaque_leaf_is_copied() -> None:
+    class Opaque:
+        def __init__(self) -> None:
+            self.v = [1]
+
+    obj = Opaque()
+    fact = Fact(_nid(), "e", "t", {"o": obj}, TS)
+    obj.v.append(2)
+    assert fact.payload["o"].v == [1]
+
+
+def test_c2_cyclic_structure_error() -> None:
+    cyc: list = []
+    cyc.append(cyc)
+    try:
+        Fact(_nid(), "e", "t", {"c": cyc}, TS)
+    except ValueError:
+        return
+    raise AssertionError("une structure cyclique doit lever ValueError")
+
+
+# --- C4 : ConditionTrace.actual_value ------------------------------------
+
+def test_c4_actual_value_mutation_raises() -> None:
+    engine = _engine_with(lambda ctx, f: [])
+    signal = _signal({"k": [1, 2]})
+    decision = engine.evaluate(signal)
+    actual = decision.trace.rule_traces[0].condition_tree.actual_value
+    assert _raises_type_error(lambda: actual.append(555))
+    assert engine._fact_store.get(signal.fact.fact_id).payload["k"] == [1, 2]
+
+
+# --- C2/C5 : copie, pickle, sérialisation --------------------------------
+
+def test_c2_pickle_roundtrip() -> None:
+    effect = Effect("t", {"a": [1, {"b": [2]}]}, "r")
+    fact = Fact(_nid(), "e", "t", {"a": [1, {"b": [2]}]}, TS)
+    assert pickle.loads(pickle.dumps(effect)) == effect
+    assert copy.deepcopy(effect) == effect
+    assert pickle.loads(pickle.dumps(fact)).payload == fact.payload
+
+
+def test_c5_asdict_json_roundtrip() -> None:
+    payload = {"a": [1, {"b": [2, Decimal("1.5")]}], "u": uuid.UUID(int=7)}
+    engine = _engine_with(lambda ctx, f: [Effect("hit", payload, "r"), {"n": [1, 2]}])
+    decision = engine.evaluate(_signal({"k": 1}))
+    context = engine._context_store.get_latest("e1")
+    effect = decision.effects[0]
+    for obj in (effect, context, decision):
+        data = dataclasses.asdict(obj)
+        text = json.dumps(data, cls=_EngineJSONEncoder)
+        assert isinstance(json.loads(text), dict)
+    back = json.loads(json.dumps(dataclasses.asdict(effect), cls=_EngineJSONEncoder))
+    assert back["payload"]["a"][1]["b"][1] == {"__type": "Decimal", "value": "1.5"}
+    assert back["payload"]["u"] == {"__type": "UUID", "value": str(uuid.UUID(int=7))}
+    fact = Fact(_nid(), "e", "t", payload, TS)
+    assert json.dumps(dataclasses.asdict(fact), cls=_EngineJSONEncoder)

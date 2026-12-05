@@ -2,115 +2,57 @@
 
 *[Version française](./docs/fr/CONTRIBUTING.md)*
 
-Thanks for your interest in `sinmonto` (*Sɛ́n mɔto*, Fon for "rule engine").
-
-This project was developed solo from a phone (Termux, Android — no PC),
-with an unusual multi-AI governance model: architectural decisions go
-through documented cross-reviews, not a single opinion. External
-contributions are welcome, within that framework.
+Thanks for your interest in `sinmonto` (*Sɛ́n mɔto*, Fon for “rule engine”).
+The project is maintained by its author and **does not accept code
+contributions**: pull requests and patches from outside the project are not
+merged. Bug reports and questions are welcome as GitHub issues.
 
 ## Before you start
 
-1. Read [`README.md`](README.md) — usage and known limitations.
-2. Read [`docs/constitution-finale.md`](docs/constitution-finale.md) §2
-   *(French)* — the **10 locked architectural decisions**. They're not
-   up for debate in an issue or PR. If a genuine technical impossibility
-   comes up while implementing (not in theory), flag it explicitly —
-   don't quietly work around it.
-3. If you're touching the core: [`AGENTS.md`](AGENTS.md) *(French)* for
-   code conventions and the exact verification routine.
+1. Read [`README.md`](README.md) for installation and known limitations.
+2. Read [`docs/core-spec.md`](docs/core-spec.md) for the observable Core
+   contract and public API.
+3. For implementation details, read [`AGENTS.md`](AGENTS.md) and
+   [`docs/production.md`](docs/production.md) where relevant.
 
-## The 10 locked decisions
+## Core invariants
 
-1. No full Rete network — light alpha indexing only.
-2. `Context` mutable during an evaluation cycle, frozen into an immutable
-   `FrozenContext` at the end (`commit()`).
-3. `Signal` (trigger) and `Fact` (information) are two distinct types.
-4. Effects-as-data: no rule executes a side effect — it returns described
-   `Effect`s, a separate executor applies them.
-5. Native explainability — every condition, true or false, must be
-   traceable.
-6. No multi-day durability in the core (`ContextStore`/`FactStore` are
-   abstract, in-memory implementations by default).
-7. Injected time (`Clock`), never `time.time()` in the engine.
-8. `engine.compile()` locks the configuration.
-9. `__slots__` on hot internal objects — never on the user `payload`.
-10. Common `Evaluable` protocol, distinct classes implementing it.
+1. No full Rete network; alpha indexing remains lightweight.
+2. Context is mutable within a cycle and frozen at commit; it is not a
+   persistent data structure.
+3. `Signal` and `Fact` are distinct types.
+4. Rules describe effects as data; an external executor applies them.
+5. Evaluated conditions are represented in the trace.
+6. The Core does not provide multi-day durability; default stores are in-memory.
+7. Time is injected through `Clock`.
+8. `engine.compile()` locks configuration.
+9. User payloads are not constrained with `__slots__`.
+10. The `Evaluable` protocol does not replace distinct domain types.
 
-## The v1.0 filter
-
-Before proposing a feature: *"does this genuinely bring v1.0 closer, or
-are we dreaming up a feature that may never actually need to exist right
-now?"* If it's the second answer, the idea belongs in
-[`docs/roadmap-vision.md`](docs/roadmap-vision.md) *(French)*, not in the
-core just yet.
-
-## Installing and running the tests
+## Install and test
 
 ```bash
-git clone https://github.com/RuleLabs/sinmonto.git
-cd sinmonto
-pip install -e .
-```
-
-Zero runtime or test dependencies — no `pytest`. Tests live in `tests/`,
-separate from the source code. From the repo root:
-
-```bash
+python -m pip install .
 python3 tests/run_all.py
 python3 examples/end_to_end.py
 ```
 
-*(`./scripts/test_all.sh` runs both in one command.)*
+The runtime Core has no third-party dependencies. Tests use the standard
+library runner; `pytest` is not required.
 
-To debug a single module: `python3 tests/run_all.py test_core`.
+## Report a bug or propose a change
 
-Files in `tests/` import `sinmonto` normally (`pip install -e .` makes
-that possible); `tests/run_all.py` also adds the repo root to `sys.path`
-as a fallback in case the editable install was skipped. A failure exits
-with a non-zero code (`os._exit(1)`), usable in CI.
+Open a GitHub issue. A useful report states what was expected, what happened,
+the smallest way to reproduce it, and the relevant test output.
 
-## How to propose a change
-
-**Typo, broken link, doc fix** — direct PR, no issue needed.
-
-**Bug fix** — Open a short issue (expected vs. observed behavior, how to
-reproduce, mini-runner output if relevant). A PR can follow immediately
-if you already have the fix.
-
-**Architectural change** (new feature, behavior change, new primitive) —
-Open an issue first. Don't start coding before the direction is
-validated. These decisions go through the **living contract** process
-([`docs/contrat-vivant-gabarit.md`](docs/contrat-vivant-gabarit.md)
-*(French)*): a written mission, cross-reviews, a structured report,
-synthesis before locking in. You can take part — propose a mission,
-respond to a report — but the final call rests with the maintainer.
-
-### What we expect in a PR
-- A clean change, a clear scope — no hidden rewrite tucked into a
-  three-line patch.
-- Relevant tests run locally, plus `examples/end_to_end.py`.
-- Docs updated (`README.md`, `CHANGELOG.md`, or `docs/`) if visible
-  behavior changes.
-- No direct import from an internal module (`from sinmonto._core import
-  Fact`) — only the `sinmonto.__all__` surface (37 names) is guaranteed.
-
-## The expected tone
-
-[`docs/journal-integration.md`](docs/journal-integration.md) *(French)*
-honestly documents bugs, false starts, and review mistakes — yours
-included, where relevant. That's not something to hide, it's a project
-value. *"I first tried X, it didn't work because Y, I ended up going
-with Z"* is a perfectly valid PR description here — preferable to a
-polished-over account.
-
-## Review
-
-The repo is maintained solo, in 0.x preview. Response time may vary
-depending on the maintainer's availability (from their phone). No SLA
-expectation; a polite ping after two weeks of silence is welcome.
+- A proposal that changes observable behavior or the API should name the
+  public contract it affects.
+- Features outside the defined release scope are decided by the maintainer.
+- Use the public names exported from `sinmonto` in examples, not
+  implementation modules such as `sinmonto._core`.
+- Do not report a security vulnerability in a public issue: follow
+  [`SECURITY.md`](SECURITY.md).
 
 ## License
 
-By contributing, you agree that your contribution is published under the
-project's license: [Apache License 2.0](LICENSE).
+`sinmonto` is released under the Apache License 2.0; see [`LICENSE`](LICENSE).

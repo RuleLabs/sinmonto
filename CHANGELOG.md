@@ -1,163 +1,303 @@
 # Changelog
 
-Toutes les modifications notables de ce projet sont documentées dans ce fichier.
-Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/),
-et ce projet adhère au [Semantic Versioning](https://semver.org/lang/fr/)
-(les versions `0.x.y` sont instables par convention — l'API n'est pas encore figée).
+*[Version française](./docs/fr/CHANGELOG.md)*
 
-L'historique détaillé — comment chaque bug a été trouvé et corrigé, y compris
-les fausses pistes — vit dans [`docs/journal-integration.md`](docs/journal-integration.md).
-Ce fichier-ci reste volontairement lisible en quelques minutes.
+All notable changes to this project are documented in this file.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
+(`0.x.y` versions are unstable by convention: the API is not frozen yet).
 
-## [Unreleased]
+The detailed history (how each bug was found and fixed, including the false
+leads) is kept in the integration log of the internal repository; it is not
+distributed with the public repository. This file is deliberately kept
+readable in a few minutes.
+
+## [0.1.0] - 2026-12-05
+
+**License.** 0.1.0 is released under the Apache 2.0 license, like the
+pre-releases before it; see `LICENSE`. The project does not accept code
+contributions: bugs and questions go through issues
+([`CONTRIBUTING.md`](CONTRIBUTING.md)), security vulnerabilities through a
+private report ([`SECURITY.md`](SECURITY.md)).
+
+Known limitations of this version, each with the test that shows it:
+[`docs/core-spec.md`](docs/core-spec.md), section 8.
+
+### Migrating from rc6
+
+One line per observable change: before, after, what the caller does.
+
+- Value read (`FrozenContext.values`, `Fact.payload`, `Effect.payload`,
+  `ConditionTrace.actual_value`): a nested value could be mutated, including
+  the object of the stored fact; any mutation now raises `TypeError`. Copy
+  first (`dict(...)`, `list(...)`).
+- A `set` read from a frozen value is a `frozenset` (`isinstance(x, set)`
+  becomes false); rules still receive a `set` from the context.
+- A structure that contains itself was accepted; it raises `ValueError` at
+  construction.
+- A payload or a context with more than 100 levels of nested containers
+  raised `RecursionError` at a variable threshold; it raises `ValueError`.
+  Flatten deeper data.
+- `Fact` and `Effect` accepted a payload that is not a mapping; they raise
+  `TypeError`. Pass a `dict`.
+- `ContextStore.save()` raises `StaleContextError` if the version is not
+  strictly greater than the saved one; it propagates from `evaluate()` when
+  two engines share a store, whatever the error policy. Reread the context
+  and retry: a retry replays hop 0 (see
+  [`docs/production.md`](docs/production.md)). A custom `ContextStore` must
+  perform the comparison and the write atomically. `sinmonto.__all__` goes
+  from 38 to 39 names (`StaleContextError`).
+- `Clock.now()` was copied as is; `evaluate()` requires a finite `Decimal`
+  that does not go back for the entity, otherwise `ClockError` and nothing is
+  saved for the hop. Return a `Decimal`; to replay a history with a
+  `ManualClock` set back in time, use a fresh store.
+- A rule that places a value that cannot be frozen in the context made
+  `evaluate()` raise a raw exception, outside the error policy; it is an
+  error of that rule, traced or raised according to `rule_error_policy`.
+- `NOT()` without children or `NOT(a, b)` were accepted; they raise
+  `InvalidConditionError`. A `NOT` takes exactly one condition.
+- The `"NOT"` `kind` (uppercase) did not behave like `"not"`; composite
+  `kind` values are normalized to lowercase.
+- Condition descriptions that contain a set or an object without `__repr__`
+  change shape: sorted set, object rendered by its class name (`<Obj>`),
+  without a memory address. Update comparisons of trace text.
+- `dataclasses.asdict()` and `json.dumps` failed on `Effect`,
+  `FrozenContext` and a `Decision` with effects; they work. Sets remain
+  non-serializable to JSON.
+- A second `compile()` raised `EngineAlreadyCompiledError` with the message
+  of `add_rule()`; the message names `compile()`.
+- Exception messages and trace labels produced by the engine were in French;
+  they are in English (for example `(no condition: always true)` instead of
+  `(pas de condition — toujours vraie)` for a rule without a condition).
+  Update comparisons of message or trace text.
+- `RuleTrace.duration_ms` (always `Decimal("0")`), chained AND/OR nested in
+  the trace and the absence of a "cascade" property on `Decision` are
+  unchanged: gate decisions, documented in section 8 of
+  `docs/core-spec.md`.
+- Documentation: `UTILISATION.md` is replaced by
+  [`docs/usage.md`](docs/usage.md); `docs/core-spec.md` and
+  `docs/production.md` are added; the internal documents (constitutions,
+  integration log, roadmap, template) and `CLAUDE.md` are no longer in the
+  public repository. `CHANGELOG.md` is now in English; its French version is
+  [`docs/fr/CHANGELOG.md`](docs/fr/CHANGELOG.md). Update your links.
+
+### Added
+- `StaleContextError` (under `EngineRuntimeError`): stale context version on
+  save.
+- [`docs/core-spec.md`](docs/core-spec.md) (Core contract),
+  [`docs/production.md`](docs/production.md) (concurrency, retention,
+  retry), [`docs/usage.md`](docs/usage.md) and
+  [`docs/benchmarks/latest.md`](docs/benchmarks/latest.md) (0.1.0 figures,
+  median of 15 runs, compared with rc6 with an A/A control), in English, with
+  French versions of the contract, the production guide and the benchmark in
+  [`docs/fr/`](docs/fr/README.md).
+- Contract tests: determinism across processes under several
+  `PYTHONHASHSEED` values with a reference fingerprint, multi-entity
+  cascades beyond one hop, Core imports limited to the stdlib, public
+  surface, known limitations, public text and documentation in English;
+  121 tests in total.
+- [`SECURITY.md`](SECURITY.md) (supported versions, private vulnerability
+  reporting) and [`TRADEMARK.md`](TRADEMARK.md) (use of the name), in English
+  and in French.
+
+### Changed
+- `evaluate()` takes a reentrant instance lock (`RLock`), cascade included:
+  concurrent evaluations of one engine are serialized.
+- `FrozenContext.values`, `Fact.payload`, `Effect.payload` and
+  `ConditionTrace.actual_value` are deeply frozen (see "Migrating from
+  rc6").
+- A rule's restore point is the frozen state of the context, taken before the
+  first rule of the hop and then after each rule; the rollback is unchanged,
+  the evaluation faster.
+- The trace description of a `FieldCondition` with an immutable reference is
+  memoized at the first evaluation; the trace text is unchanged.
+- Contributions: no code contributions; bugs and questions go through issues
+  ([`CONTRIBUTING.md`](CONTRIBUTING.md)).
+- Exception messages, trace labels and public docstrings in English (see
+  "Migrating from rc6").
+- `CHANGELOG.md`, the bug report template, the comments of `pyproject.toml`
+  and of the publish workflow, and the output of `tests/run_all.py`,
+  `examples/end_to_end.py` and `scripts/test_all.sh` in English.
+- Releases to PyPI use trusted publishing (OpenID Connect): the publish
+  workflow no longer reads an API token from the repository secrets.
+- Examples are no longer limited to payments: the README quickstart and
+  `examples/end_to_end.py` apply a policy to the tool calls of an AI agent,
+  and [`docs/usage.md`](docs/usage.md) adds rules from operations, security
+  and payments.
+- Package metadata: the author's email address is removed; the keywords and
+  classifiers no longer point to a single domain (removal of `fintech`,
+  `fraud-detection` and the Financial category; addition of
+  `policy-engine`, `ai-agents`, `guardrails`, `audit-trail`, etc.).
+
+### Fixed
+- Lost update: two evaluations that start from the same context version no
+  longer silently overwrite each other (`StaleContextError`).
+- Mutating a value read no longer corrupts the stored fact, the saved
+  context or the trace.
+- The promised `asdict()` and JSON serialization work on `Effect`,
+  `FrozenContext` and `Decision`.
+- `NOT` requires exactly one child; the case of `kind` no longer separates
+  validation, indexing and evaluation.
+- Condition descriptions are deterministic: neither hash order nor memory
+  address.
+- A context that cannot be frozen is an error of the rule that produced it.
+- `Fact` and `Effect` reject a payload that is not a mapping.
+- A second `compile()` has its own message.
+- Depth bounded to 100 levels, deterministic rejection with `ValueError`.
+- The injected clock is validated: `ClockError` is raised, as its contract
+  announced.
+
+### Removed
+- `docs/benchmark-rc4.md` (rc4 figures), `UTILISATION.md`, the internal
+  documents and `CLAUDE.md` from the public repository (see "Migrating from
+  rc6").
 
 ## [0.1.0rc6] - 2026-09-23
 
 ### Fixed
-- Marqueur `py.typed` (PEP 561) manquant alors que `pyproject.toml`
-  déclare déjà le classifier `"Typing :: Typed"` — les outils de typage
-  (mypy, pyright) ne faisaient pas confiance aux annotations d'un
-  `sinmonto` installé sans ce fichier. Ajouté ; build réel vérifié
-  (`python -m build` + `twine check`) sur sdist et wheel.
-- Deux notes de doc obsolètes nettoyées (`constitution-noyau.md` §12/§13) :
-  le benchmark de charge et le packaging listés comme "pas encore faits"
-  l'étaient déjà.
+- Missing `py.typed` marker (PEP 561) although `pyproject.toml` already
+  declares the `"Typing :: Typed"` classifier: typing tools (mypy, pyright)
+  did not trust the annotations of an installed `sinmonto` without this
+  file. Added; real build checked (`python -m build` + `twine check`) on
+  sdist and wheel.
+- Two outdated documentation notes cleaned up (`constitution-noyau.md`
+  §12/§13): the load benchmark and the packaging listed as "not done yet"
+  were already done.
 
 ### Note
-Rien ne bloque encore un `0.1.0` stable côté code : les points de
-`constitution-noyau.md` §12 "reste ouvert" sont explicitement hors
-scope pour cette preview, pas des manques. Le vrai jalon restant est
-externe : publier sur PyPI (workflow prêt, jamais déclenché) pour
-obtenir le premier retour d'usage réel que le README pose comme condition
-avant de considérer la 0.x figée.
+Nothing on the code side blocks a stable `0.1.0` yet: the
+`constitution-noyau.md` §12 "still open" items are explicitly out of scope
+for this preview, not gaps. The real remaining milestone is external:
+publishing on PyPI (workflow ready, never triggered) to get the first real
+usage feedback that the README sets as a condition before considering 0.x
+frozen.
 
 ## [0.1.0rc5] - 2026-09-22
 
 ### Fixed
-- `AlphaIndex` écartait silencieusement une règle `NOT` (ex. `~(Field("vip") == True)`)
-  quand le champ concerné est **absent** du fait — précisément le cas où la
-  condition doit matcher. Violait le contrat "un sur-ensemble de candidates,
-  jamais un sous-ensemble". Toute règle dont l'arbre de condition contient un
-  `NOT` va désormais dans `_unindexed` (toujours candidate).
-- `InMemoryFactStore.query()` pouvait lever `KeyError` si un `fact_id` était
-  ajouté deux fois (redélivrance amont "at-least-once") et que la première
-  occurrence était évincée du ring buffer.
-- `_EngineJSONEncoder` plantait (`UnicodeDecodeError`) sur des `bytes` qui ne
-  sont pas de l'UTF-8 valide — encode maintenant en base64, sans exception
-  possible quelle que soit la séquence d'octets.
-- `pyproject.toml` restait à `0.1.0rc3` alors que `sinmonto.__version__` disait
-  déjà `0.1.0rc4` — deux sources de vérité contradictoires (`pip show sinmonto`
-  mentait). Passé en versioning dynamique (`[tool.hatch.version]` lit
-  `sinmonto/_version.py`) : une seule source de vérité désormais, structurellement.
-- File FIFO de la cascade de signaux dérivés : `list.pop(0)` (O(n), donc O(n²)
-  cumulé) remplacé par `collections.deque.popleft()` (O(1)).
+- `AlphaIndex` silently discarded a `NOT` rule (e.g. `~(Field("vip") == True)`)
+  when the field concerned is **absent** from the fact, precisely the case
+  where the condition must match. This violated the contract "a superset of
+  candidates, never a subset". Any rule whose condition tree contains a `NOT`
+  now goes into `_unindexed` (always a candidate).
+- `InMemoryFactStore.query()` could raise `KeyError` if a `fact_id` was added
+  twice (upstream "at-least-once" redelivery) and the first occurrence was
+  evicted from the ring buffer.
+- `_EngineJSONEncoder` crashed (`UnicodeDecodeError`) on `bytes` that are not
+  valid UTF-8; it now encodes in base64, with no possible exception whatever
+  the byte sequence.
+- `pyproject.toml` stayed at `0.1.0rc3` while `sinmonto.__version__` already
+  said `0.1.0rc4`: two contradictory sources of truth (`pip show sinmonto`
+  was lying). Switched to dynamic versioning (`[tool.hatch.version]` reads
+  `sinmonto/_version.py`): a single source of truth from now on, structurally.
+- FIFO queue of the derived-signal cascade: `list.pop(0)` (O(n), hence O(n²)
+  cumulative) replaced by `collections.deque.popleft()` (O(1)).
 
-Les 4 bugs et le point de performance ont été trouvés par un audit adversarial
-(Grok, campagne de benchmark rc4) — détail complet, reproduction et correction
-de chacun : [`journal-integration.md`](docs/journal-integration.md), entrée
-du 22 septembre 2026.
+The 4 bugs and the performance point were found by an adversarial audit
+(Grok, rc4 benchmark campaign). The reproduction and fix details are kept in
+the internal integration log; this changelog keeps the public summary
+(entry of September 22, 2026).
 
 ### Added
-- `docs/benchmark-rc4.md` et `scripts/benchmark.py` — chiffres mesurés
-  (pas estimés) et harness reproductible pour l'évaluation, la cascade, le
-  `FactStore`, la comparaison avec une boucle Python nue et la mémoire.
+- `docs/benchmark-rc4.md` and `scripts/benchmark.py`: measured figures (not
+  estimates) and a reproducible harness for evaluation, the cascade, the
+  `FactStore`, the comparison with a bare Python loop and memory.
 
 ## [0.1.0rc4] - 2026-09-22
 
 ### Added
-- Cascade de signaux dérivés : `EvaluationResult.derived_signals` est
-  désormais traité par une file FIFO interne à `evaluate()` (jamais
-  réinjecté dans le même cycle), avec `max_derived_depth` réellement
-  appliqué (défaut : 3). Une seule `Decision` agrège les effets et la
-  trace de toute la cascade.
-- `MaxDerivedDepthExceededError` (`EngineRuntimeError`) : levée quand
-  `rule_error_policy="fail_loud"` et qu'un signal dérivé dépasserait
-  `max_derived_depth` ; sous `continue`/`fail_fast`, le signal est
-  abandonné mais tracé explicitement (`rule_id="__max_derived_depth__"`)
-  et `Decision.has_errors` passe à `True` — jamais de troncature
-  silencieuse.
-- `RuleTrace.hop` et `RuleTrace.trigger_signal_id` (défauts
-  rétrocompatibles) pour distinguer deux évaluations du même `rule_id` à
-  des hops différents de la cascade.
-- 8 nouveaux tests couvrant la cascade (agrégation en une Decision,
-  visibilité du contexte entre hops, chaînage de la causality — y compris
-  à travers deux `entity_id` différents —, comportement aux deux bornes
-  de `max_derived_depth`).
+- Derived-signal cascade: `EvaluationResult.derived_signals` is now processed
+  by a FIFO queue internal to `evaluate()` (never reinjected into the same
+  cycle), with `max_derived_depth` actually enforced (default: 3). A single
+  `Decision` aggregates the effects and the trace of the whole cascade.
+- `MaxDerivedDepthExceededError` (`EngineRuntimeError`): raised when
+  `rule_error_policy="fail_loud"` and a derived signal would exceed
+  `max_derived_depth`; under `continue`/`fail_fast`, the signal is dropped but
+  traced explicitly (`rule_id="__max_derived_depth__"`) and
+  `Decision.has_errors` becomes `True`: never a silent truncation.
+- `RuleTrace.hop` and `RuleTrace.trigger_signal_id` (backward-compatible
+  defaults) to tell apart two evaluations of the same `rule_id` at different
+  hops of the cascade.
+- 8 new tests covering the cascade (aggregation into one Decision, context
+  visibility between hops, causality chaining, including across two
+  different `entity_id` values, behavior at both bounds of
+  `max_derived_depth`).
 
 ### Changed
-- Racine du dépôt allégée : les documents de gouvernance (constitutions, journal
-  d'intégration, roadmap, contrat vivant) déplacés vers `docs/`. Aucun changement
-  fonctionnel du noyau.
-- Surface publique : 38 noms dans `sinmonto.__all__` (37 + `MaxDerivedDepthExceededError`).
+- Lighter repository root: the governance documents (constitutions,
+  integration log, roadmap, living contract) moved to `docs/`. No functional
+  change to the core.
+- Public surface: 38 names in `sinmonto.__all__` (37 +
+  `MaxDerivedDepthExceededError`).
 
 ## [0.1.0rc3] - 2026-08-07
 
 ### Fixed
-- `Fact.payload` / `Effect.payload` : copie **profonde** (`copy.deepcopy`) au lieu
-  d'une copie superficielle — une valeur imbriquée (liste, dict) mutée après
-  construction ne pouvait plus corrompre l'objet, mais restait encore accessible
-  en mutation directe à travers le proxy. `Effect.payload` n'avait auparavant
-  aucune protection du tout.
-- Packaging : `CLAUDE.md` (symlink vers `AGENTS.md`) correctement préservé lors
-  de la création d'archives (`zip -y`).
+- `Fact.payload` / `Effect.payload`: **deep** copy (`copy.deepcopy`) instead
+  of a shallow copy. A nested value (list, dict) mutated after construction
+  could no longer corrupt the object, but was still open to direct mutation
+  through the proxy. `Effect.payload` previously had no protection at all.
+- Packaging: `CLAUDE.md` (symlink to `AGENTS.md`) correctly preserved when
+  creating archives (`zip -y`).
 
 ### Changed
-- La garantie de déterminisme bit-à-bit (mêmes entrées ⇒ même sortie) exclut
-  désormais explicitement `DecisionTrace.trace_id` (UUID généré à chaque
-  évaluation, non reproductible par construction).
+- The bit-for-bit determinism guarantee (same inputs ⇒ same output) now
+  explicitly excludes `DecisionTrace.trace_id` (UUID generated at each
+  evaluation, not reproducible by construction).
 
 ## [0.1.0rc2] - 2026-08-07
 
 ### Added
-- Atomicité réelle des règles : snapshot de `ctx._values` avant chaque
-  `rule.evaluate()`, restauré si la règle lève une exception — une mutation
-  directe via `ctx.set()` ne survit plus à un crash.
-- Validation `Signal.entity_id` contre `fact.entity_id` (`ValueError` explicite
-  si les deux sont fournis et diffèrent).
-- Validation à la construction des opérateurs `FieldCondition` et des `kind`
-  de `CompositeCondition` (`InvalidConditionError` immédiate).
-- `InvalidEffectError` sur un retour d'action non reconnu, ou un retour direct
-  d'`EvaluationResult` (désormais interdit — pouvait écraser la trace déjà
-  calculée par la règle).
-- Copie défensive de `Fact._payload` à la construction.
-- `causality` chaînée : `(fact.fact_id, *fact.causality)` pour un fait,
-  `(signal.signal_id,)` pour un timer (au lieu de vide).
-- Code de sortie non nul du mini-runner de tests (`_testing.py`) en cas
-  d'échec — exploitable en CI.
+- Real rule atomicity: snapshot of `ctx._values` before each
+  `rule.evaluate()`, restored if the rule raises an exception; a direct
+  mutation through `ctx.set()` no longer survives a crash.
+- Validation of `Signal.entity_id` against `fact.entity_id` (explicit
+  `ValueError` if both are provided and differ).
+- Validation at construction of `FieldCondition` operators and
+  `CompositeCondition` `kind` values (immediate `InvalidConditionError`).
+- `InvalidEffectError` on an unrecognized action return, or a direct return of
+  `EvaluationResult` (now forbidden: it could overwrite the trace already
+  computed by the rule).
+- Defensive copy of `Fact._payload` at construction.
+- Chained `causality`: `(fact.fact_id, *fact.causality)` for a fact,
+  `(signal.signal_id,)` for a timer (instead of empty).
+- Non-zero exit code of the test mini-runner (`_testing.py`) on failure,
+  usable in CI.
 
 ### Fixed
-- Copie profonde du contexte à `commit()` et au rechargement d'un
-  `FrozenContext` existant — un objet imbriqué muté après coup ne corrompt
-  plus rétroactivement un état déjà figé.
-- `InMemoryFactStore(max_facts=0)` lève un `ValueError` clair au lieu d'un
-  `IndexError` obscur.
+- Deep copy of the context at `commit()` and when reloading an existing
+  `FrozenContext`: a nested object mutated afterwards no longer
+  retroactively corrupts an already frozen state.
+- `InMemoryFactStore(max_facts=0)` raises a clear `ValueError` instead of an
+  obscure `IndexError`.
 
 ### Changed
-- Contrat public clarifié : les 37 noms de `sinmonto.__all__` sont la
-  surface stable, remplaçant un placeholder de documentation ("Symbole")
-  jamais réellement implémenté.
-- Version, licence (Apache-2.0) et nom du package verrouillés de façon
-  cohérente dans tous les fichiers de gouvernance.
+- Public contract clarified: the 37 names of `sinmonto.__all__` are the
+  stable surface, replacing a documentation placeholder ("Symbole") never
+  actually implemented.
+- Version, license (Apache-2.0) and package name locked consistently across
+  all governance files.
 
 ## [0.1.0-rc1] - 2026-08-04
 
 ### Added
-- Première version assemblée et testée de bout en bout du noyau `sinmonto`.
-- Objets fondamentaux : `Fact`, `Signal`, `Effect`, `Decision`, `EvaluationResult`,
-  horloge injectée (`Clock` / `ManualClock`).
-- Contexte à deux phases (`EvaluationContext` mutable → `FrozenContext` immuable
-  via `commit()`), avec persistance par entité (`ContextStore` /
+- First assembled and end-to-end tested version of the `sinmonto` core.
+- Fundamental objects: `Fact`, `Signal`, `Effect`, `Decision`,
+  `EvaluationResult`, injected clock (`Clock` / `ManualClock`).
+- Two-phase context (mutable `EvaluationContext` → immutable `FrozenContext`
+  through `commit()`), with per-entity persistence (`ContextStore` /
   `InMemoryContextStore`).
-- DSL de conditions (`Field`, opérateurs, compositions AND/OR/NOT) et
-  décorateur `@rule`.
-- Moteur (`DecisionEngine`) : indexation alpha légère, `compile()` /
-  `evaluate()`, politiques d'erreur `continue` / `fail_fast` / `fail_loud`.
-- Traces d'explication en arbre (`ConditionTrace`, `RuleTrace`, `DecisionTrace`).
-- Tie-breaking déterministe à priorité égale (ordre d'insertion stable).
-- Suite de tests interne sans dépendance externe (mini-runner par module +
+- Condition DSL (`Field`, operators, AND/OR/NOT compositions) and `@rule`
+  decorator.
+- Engine (`DecisionEngine`): lightweight alpha indexing, `compile()` /
+  `evaluate()`, `continue` / `fail_fast` / `fail_loud` error policies.
+- Tree-shaped explanation traces (`ConditionTrace`, `RuleTrace`,
+  `DecisionTrace`).
+- Deterministic tie-breaking at equal priority (stable insertion order).
+- Internal test suite with no external dependency (per-module mini-runner +
   `examples/end_to_end.py`).
 
-### Known limitations (assumées, documentées dès le départ)
-- Signaux dérivés acceptés par l'API mais non traités (pas de cascade de règles).
-- `RuleTrace.duration_ms` toujours à zéro (non mesuré).
-- Pas de fenêtres temporelles, de FSM, ni de `engine.replay()`.
+### Known limitations (accepted, documented from the start)
+- Derived signals accepted by the API but not processed (no rule cascade).
+- `RuleTrace.duration_ms` always zero (not measured).
+- No time windows, no FSM, no `engine.replay()`.

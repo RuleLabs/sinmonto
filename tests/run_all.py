@@ -68,7 +68,7 @@ def run(only: str | None = None) -> None:
                 print(f"  ERROR {name}: {type(e).__name__}: {e}")
                 traceback.print_exc()
 
-    print(f"\n{total} tests, {failures} échec(s).")
+    print(f"\n{total} tests, {failures} failure(s).")
     if failures:
         sys.stdout.flush()
         sys.stderr.flush()

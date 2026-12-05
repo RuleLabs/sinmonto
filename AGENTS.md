@@ -1,57 +1,59 @@
 # AGENTS.md
 
-Instructions pour toute IA (Claude Code, Cursor, Copilot, ou autre) travaillant sur ce dépôt. Lis ceci avant de toucher au code.
+Instructions for AI assistants and maintainers modifying Sinmonto itself.
+Read this file before changing the Core. For application usage, start with
+[`docs/usage.md`](docs/usage.md). The public Core contract is in
+[`docs/core-spec.md`](docs/core-spec.md); integration responsibilities are in
+[`docs/production.md`](docs/production.md).
 
-**Ce fichier est pour modifier `sinmonto` lui-même.** Si tu dois juste *utiliser* la bibliothèque dans un autre projet (écrire des règles, appeler `evaluate()`...), lis [`UTILISATION.md`](./UTILISATION.md) à la place — plus court, orienté API, pas gouvernance du dépôt.
+## Project contract
 
-## Ce projet en une phrase
+Do not redesign the architecture when implementing a task. If an actual
+technical impossibility appears, report the reproducer and its observable
+impact before proposing a contract change.
 
-`sinmonto` — moteur de décision événementiel, explicable, en Python pur, zéro dépendance. Voir `docs/fr/README.md` pour l'usage (le `README.md` à la racine est en anglais depuis la traduction FR/EN), `docs/constitution-finale.md` et `docs/constitution-noyau.md` pour l'architecture complète.
+1. No full Rete network; use lightweight alpha indexing by field name.
+2. `EvaluationContext` is mutable during a cycle and becomes a frozen
+   `FrozenContext` at commit; it is not a persistent data structure.
+3. `Signal` (trigger) and `Fact` (information) are distinct types.
+4. Effects are data. Rules do not perform network calls, database writes or
+   other side effects; an application-owned executor applies effects.
+5. Every evaluated condition, true or false, is represented in the trace.
+6. The Core does not provide multi-day durability. `ContextStore` and
+   `FactStore` are interfaces with in-memory defaults.
+7. Time is injected through `Clock`; the engine does not call `time.time()`.
+8. `engine.compile()` locks configuration; adding a rule afterwards raises
+   `EngineAlreadyCompiledError`.
+9. Use `__slots__` on hot internal objects, never to constrain user payloads.
+10. `Rule` and future evaluable types remain distinct implementations of the
+    `Evaluable` protocol.
 
-## Règles non négociables
+## Public API and files
 
-Ne propose jamais d'architecture alternative aux 10 décisions ci-dessous. Ne les redébats pas. Si une impossibilité technique apparaît en implémentant réellement (pas en théorie), signale-la explicitement — ne la contourne pas en silence, ne modifie pas la spec toi-même pour l'éviter.
-
-1. Pas de réseau Rete complet — indexation alpha légère uniquement (par nom de champ).
-2. `Context` mutable pendant un cycle, figé en `FrozenContext` immuable à la fin (`commit()`) — jamais d'immuabilité totale à la façon persistante.
-3. `Signal` (déclencheur, porte `entity_id`) et `Fact` (information) sont deux types distincts.
-4. Effects-as-data : aucune règle n'exécute d'effet de bord. Elle retourne des `Effect` décrits ; un exécuteur séparé les applique.
-5. Explicabilité native : chaque condition, vraie ou fausse, doit être traçable via l'arbre `ConditionTrace`.
-6. Pas de durabilité multi-jours dans le cœur. `ContextStore`/`FactStore` abstraits, implémentations en mémoire par défaut.
-7. Temps injecté (`Clock`), jamais `time.time()` dans le moteur.
-8. `engine.compile()` verrouille la configuration ; aucune règle ajoutée après sans lever `EngineAlreadyCompiledError`.
-9. `__slots__` sur les objets internes chauds — jamais sur le `payload` utilisateur (reste un `dict` libre, exposé en lecture seule via `MappingProxyType`).
-10. Protocole `Evaluable` commun, classes distinctes (`Rule`, futures `Transition`) qui l'implémentent — pas de type générique fourre-tout.
-
-## Conventions de nommage et de fichiers
-
-- Tous les fichiers internes sont préfixés `_` (`_core.py`, `_engine.py`...), sans exception. Seul `__init__.py` est un chemin d'import public garanti — voir `docs/constitution-finale.md` §8.
-- Les 37 noms de `sinmonto.__all__` sont le contrat public stable (`from sinmonto import <nom>`). Ne jamais documenter ni recommander un import qualifié par module (`sinmonto._core.Fact`). (Avant 2026-08, cette ligne disait « seul `sinmonto.Symbole` » — un placeholder jamais rempli, corrigé en revue croisée.)
-- PEP8 strict. Verbes pour les actions (`evaluate`, `compile`, `commit`), noms pour les objets.
+- The guaranteed import surface is `from sinmonto import ...`, as listed in
+  `sinmonto.__all__`. Do not document imports from internal modules such as
+  `sinmonto._engine` or `sinmonto._core`.
+- Internal Python modules use a leading underscore. Keep tests in `tests/`.
+- Update `docs/core-spec.md`, `docs/usage.md` and `docs/production.md` when
+  observable behavior or integration responsibilities change, and keep the
+  French versions in `docs/fr/` in step with the English documents.
+- The Core must remain free of runtime third-party dependencies.
 
 ## Tests
 
-Les tests vivent dans `tests/`, séparés du code source (Phase 3 de la restructuration, 2026-08) — pas dans les modules `sinmonto/*.py`. Zéro dépendance de test (`tests/run_all.py`, runner interne à découverte automatique, pas livré dans le package installé).
+Run from the repository root:
 
 ```bash
-python3 tests/run_all.py              # tout, depuis la racine du dépôt
-python3 tests/run_all.py test_core    # un seul module, pour déboguer
+python3 tests/run_all.py
+python3 examples/end_to_end.py
 ```
 
-Les imports internes sont relatifs (`from ._core import Fact`) — un module ne peut donc pas s'exécuter avec `python3 sinmonto/_core.py` en direct. `pip install -e .` (voir `docs/fr/CONTRIBUTING.md`) rend `sinmonto` importable depuis `tests/` ; `run_all.py` ajoute aussi la racine du dépôt à `sys.path` en secours.
+For a single test module, pass its module name to the runner, for example:
 
-## État actuel (v0.1.0rc6 — preview technique)
+```bash
+python3 tests/run_all.py test_core
+```
 
-Fait et testé de bout en bout (53 tests, `tests/` + intégration) : objets fondamentaux, contexte à deux phases avec persistance (`ContextStore`), trace d'explication en arbre, DSL avec opérateurs, moteur avec indexation alpha, tie-breaking déterministe, gestion d'erreur (`continue`/`fail_fast`/`fail_loud`), cascade de signaux dérivés (file FIFO `deque`, `max_derived_depth`, causality chaînée par hop).
-
-Corrigé en revue croisée multi-IA (2026-08) — voir `docs/journal-integration.md` : atomicité réelle des règles (snapshot/restore de `ctx`, y compris mutation directe), copie profonde du contexte (y compris `Fact`/`Effect.payload`), validation `Signal.entity_id`/opérateurs de condition/kind composite/retours d'action, `causality` chaînée, code de sortie non nul du runner de tests sur échec.
-
-Cascade de signaux dérivés câblée (2026-09), synthèse de revue croisée 5 IA — voir `docs/journal-integration.md`.
-
-Corrigé en audit adversarial (2026-09, Grok, benchmark rc4) : `AlphaIndex` qui écartait silencieusement un `NOT` sur champ absent, `KeyError` sur `fact_id` dupliqué dans `InMemoryFactStore`, `_EngineJSONEncoder` qui plantait sur `bytes` non-UTF-8, `pyproject.toml` désynchronisé de `_version.py` (passé en versioning dynamique), `list.pop(0)` → `deque.popleft()` dans la cascade. Voir `docs/journal-integration.md` et `docs/benchmark-rc4.md`.
-
-Pas encore fait, ne pas assumer que c'est câblé : mesure réelle de `duration_ms`, aplatissement des AND chaînés dans la trace, politique de rétention sur les stores mémoire. Voir `docs/roadmap-vision.md` et `docs/journal-integration.md` pour le détail et l'historique complet des décisions.
-
-## Processus
-
-Toute évolution architecturale (pas une simple implémentation) passe par `docs/contrat-vivant-gabarit.md` — mission écrite, rapport structuré en retour, synthèse avant verrouillage. Ne pas modifier `docs/constitution-finale.md` unilatéralement.
+Do not weaken or delete existing tests to make a change pass. A code change
+that affects a public contract must include a regression test and update the
+relevant documentation.

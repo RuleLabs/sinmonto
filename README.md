@@ -3,30 +3,53 @@
 *[Version française](./docs/fr/README.md)*
 
 [![tests](https://github.com/RuleLabs/sinmonto/actions/workflows/tests.yml/badge.svg)](https://github.com/RuleLabs/sinmonto/actions/workflows/tests.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](pyproject.toml)
 
-Explainable, deterministic event-driven decision engine, in pure Python — zero dependencies.
+Explainable, deterministic event-driven decision engine, in pure Python —
+zero runtime dependencies.
 
-From the Fon *Sɛ́n mɔto* ("rule engine"). Every decision carries its own proof: why a rule matched, why another didn't, in what order, with what actual values at the time of evaluation.
+The name comes from Fon *Sɛ́n mɔto* (“rule engine”). Each decision carries
+an explanation of rule matching, evaluation order and the values observed at
+evaluation time.
 
-**Status: `0.1.0rc6` — technical preview.** The core is tested (53 tests in `tests/` + end-to-end integration) and the silent bugs found in multi-AI cross-review are fixed (see "Known limitations" below for what's deliberately left open). Staying in pre-release until a first round of real external usage feedback — the 0.x API isn't locked yet.
+Typical uses include guardrails for the tool calls of AI agents, security
+and access policies, operations and IoT alerting, and e-commerce or payment
+rules.
+
+**License:** open source under the [Apache License 2.0](./LICENSE); see
+[License](#license).
 
 ## Why
 
-- **Zero dependencies** — installs and audits anywhere, no dependency tree for a security team to sign off on.
-- **Native explainability** — every decision produces a complete trace tree, not a log bolted on afterward.
-- **Effects-as-data** — a rule never makes a network call or a database write. It describes an `Effect`. A separate executor applies it. This makes the engine testable and replayable by construction.
-- **Per-entity persistent state** — a `ContextStore` keeps an entity's memory (user, device, transaction) from one event to the next, without which no running count or cumulative score is possible.
-- **Deterministic** — same inputs, same rule-registration order ⇒ same output, bit for bit, including on priority ties. *(Explicit exception: `DecisionTrace.trace_id`, a UUID generated on every evaluation, not reproducible by construction — the guarantee covers matched rules, effects, evaluation order, and context state, not generated identifiers.)*
+- **Zero runtime dependencies:** no runtime dependency tree to review.
+- **Native explainability:** a decision includes a trace tree rather than a
+  log added after the fact.
+- **Effects as data:** rules describe `Effect` values; they do not perform
+  network calls or database writes. An application-owned executor applies
+  effects.
+- **Context per entity:** the context store carries an entity's state from
+  one evaluation to the next. The default stores are in-memory and are not
+  durable.
+- **Deterministic evaluation:** with the same inputs and rule-registration
+  order, rule matches, effects, evaluation order and context state are
+  deterministic. `DecisionTrace.trace_id` is a newly generated UUID and is
+  excluded from this guarantee.
 
 ## Installation
 
+From PyPI:
+
 ```bash
-pip install sinmonto
+python -m pip install sinmonto
 ```
 
-*(Since the version is a pre-release (`0.1.0rc6`), a plain `pip install sinmonto` won't pick it up once published on PyPI — you'll need `pip install --pre sinmonto`, consistent with the preview status above. Until then: `pip install -e .` from a local copy of the repo.)*
+Or from a clone of the repository:
+
+```bash
+git clone https://github.com/RuleLabs/sinmonto.git
+cd sinmonto
+python -m pip install .
+```
 
 ## Example
 
@@ -38,46 +61,94 @@ from sinmonto import DecisionEngine, Effect, Fact, Field, Signal, rule
 
 engine = DecisionEngine()
 
-@rule(name="high_amount_alert", priority=100,
-      condition=(Field("amount") > 1000) & (Field("vip") == False),
-      engine=engine)
-def check_high_amount(ctx, fact):
-    return Effect("FLAG_TRANSACTION", {"reason": "high_amount_non_vip"}, "high_amount_alert")
+@rule(
+    name="approve_destructive_commands",
+    priority=100,
+    condition=(Field("tool") == "shell") & (Field("risk") == "destructive"),
+    engine=engine,
+)
+def require_approval(ctx, fact):
+    return Effect(
+        "REQUIRE_APPROVAL",
+        {"command": fact.payload["command"]},
+        "approve_destructive_commands",
+    )
 
 engine.compile()
 
-fact = Fact(fact_id=uuid4(), entity_id="usr_99", fact_type="payment",
-            _payload={"amount": 2500, "vip": False}, timestamp=Decimal("0"))
-signal = Signal(signal_id=uuid4(), fact=fact, signal_type="payment_received", timestamp=Decimal("0"))
+fact = Fact(
+    fact_id=uuid4(),
+    entity_id="agent_7",
+    fact_type="tool_call",
+    _payload={"tool": "shell", "command": "rm -rf ./build", "risk": "destructive"},
+    timestamp=Decimal("0"),
+)
+signal = Signal(
+    signal_id=uuid4(),
+    fact=fact,
+    signal_type="tool_call_requested",
+    timestamp=Decimal("0"),
+)
 
 decision = engine.evaluate(signal)
 
 print(decision.effects)
-# (Effect(effect_type='FLAG_TRANSACTION', payload={'reason': 'high_amount_non_vip'}, rule_id='high_amount_alert'),)
+# (Effect(effect_type='REQUIRE_APPROVAL', payload={'command': 'rm -rf ./build'}, rule_id='approve_destructive_commands'),)
 
 trace = decision.trace.rule_traces[0]
 print(trace.condition_tree.description, "->", trace.condition_tree.result)
-# amount gt 1000 -> True
+# AND -> True
 ```
 
-A second signal for `usr_99` automatically picks up the context from the first — see [`examples/end_to_end.py`](./examples/end_to_end.py) and `ContextStore`.
+The `DecisionEngine` must be compiled before evaluation. A second signal for
+`agent_7` reuses that entity's context. The rule only describes the decision:
+the application that runs the agent applies `REQUIRE_APPROVAL`, for example
+by asking a human before running the command. See
+[`examples/end_to_end.py`](./examples/end_to_end.py) for a larger scenario and
+[`docs/usage.md`](./docs/usage.md) for rules from other domains.
 
-## Cross-review status (2026-08 – 2026-09)
+## Known limitations
 
-The repo went through a multi-AI code cross-review (ChatGPT, Grok, DeepSeek, Kimi, Qwen, Meta AI). Six silent bugs — the ones that betrayed the explainability/determinism promise rather than simple documented gaps — were fixed before this preview: deep-copied context, real rule atomicity (snapshot/restore, including direct `ctx` mutation), `Signal.entity_id`/condition-operator/action-return validation, defensive payload copying, chained `causality`. A second pass (rc2 → rc3), on the actual repo this time rather than a zip, fixed three additional points: deep (not just shallow) copying on `Fact.payload`/`Effect.payload`, clarifying that bit-for-bit determinism excludes `trace_id`, and a packaging issue on `CLAUDE.md`. A third pass (rc3 → rc4, 2026-09) closed the last item deferred from the initial preview: derived-signal cascading (`EvaluationResult.derived_signals`) is now processed by an internal FIFO queue inside `evaluate()`, with `max_derived_depth` actually enforced and causality chained across hops — synthesized from independent reports by Kimi, ChatGPT, Grok, Gemini and Qwen, including two contract deviations caught by replaying each report's code against the already-locked spec rather than taking any one at face value.
+- `RuleTrace.duration_ms` is always `Decimal("0")`; execution time
+  is not measured.
+- Chained `AND`/`OR` conditions remain nested in the trace; evaluation and
+  short-circuiting still work.
+- The default stores are not persistent: `InMemoryContextStore` has no size
+  limit or eviction, and `InMemoryFactStore` keeps at most `max_facts` facts
+  (100,000 by default). They are not suitable as durable storage for
+  long-running production workloads without an application-managed adapter.
+- A cascade is not one transaction: each hop commits its own context.
+- There are no time windows, state transitions, or `engine.replay()` in this
+  release.
+- Opaque mutable objects nested inside a frozen value are copied but are not
+  recursively frozen by Sinmonto; callers should avoid mutating them.
+- The JSON encoder does not serialize `set` or `frozenset` values.
+- The static-import check for offline Core imports is an AST test, not a proof
+  against all dynamic imports or runtime network access.
 
-## Known limitations (v0.1.0-preview) — assumed, not bugs
+The full list, each with the test that shows the behavior, is in section 8
+of [`docs/core-spec.md`](./docs/core-spec.md).
 
-- `RuleTrace.duration_ms` is always `Decimal("0")` — no real execution-time measurement yet.
-- Nested AND chains aren't flattened in the trace — cosmetic, the logic and short-circuiting remain correct.
-- No retention policy on `InMemoryContextStore`/`InMemoryFactStore` — in-memory stores meant for tests/demos/prototypes, not long-running production without a dedicated adapter.
-- No time windows, state transitions (FSM), or `engine.replay()` yet.
-- `Fact.payload`/`Effect.payload`/`FrozenContext.values` are protected by deep copy at construction (an external mutation no longer affects them) and read-only `MappingProxyType` at the top level — but `MappingProxyType` only protects that top level: mutating a nested value *through* the proxy (`obj.payload["nested"]["x"] = ...`) is still possible. Not a security hole (an external caller can no longer do anything from their own reference), but not a recursive deep-freeze either.
+See [`docs/core-spec.md`](./docs/core-spec.md) for the Core contract,
+[`docs/production.md`](./docs/production.md) for integration guarantees and
+responsibilities, and [`docs/benchmarks/latest.md`](./docs/benchmarks/latest.md)
+for measured performance.
 
-## Using sinmonto with the help of an AI
+## Using sinmonto
 
-[`UTILISATION.md`](./UTILISATION.md) *(French)* — a contributor who *uses* sinmonto (rather than modifying its core) should start there, human or AI. It avoids guessing the API — a real problem: several AIs without repo access invented plausible but fictional class names while working on this project. To contribute to the core itself, see [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`AGENTS.md`](./AGENTS.md) instead.
+Start with [`docs/usage.md`](./docs/usage.md) if you are using the library in
+an application. To report a bug or follow core development, read
+[`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`AGENTS.md`](./AGENTS.md).
 
 ## License
 
-Apache License 2.0 — see [`LICENSE`](./LICENSE).
+`sinmonto` is open source under the [Apache License 2.0](./LICENSE). You may
+use it, including in production and for commercial work, modify it and
+redistribute it, at no cost. If you redistribute it, keep the license and the
+copyright notice, and mark the files you changed. It comes without warranty.
+Copyright 2026 Clarel Gnimadi.
+
+The project does not accept code contributions: report bugs through issues
+(see [`CONTRIBUTING.md`](./CONTRIBUTING.md)) and security vulnerabilities
+privately (see [`SECURITY.md`](./SECURITY.md)). Use of the name is described
+in [`TRADEMARK.md`](./TRADEMARK.md).

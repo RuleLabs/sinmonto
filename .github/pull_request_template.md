@@ -1,25 +1,24 @@
-## Résumé
-Décris en quelques lignes ce que fait cette PR. `Closes #...` si applicable.
+<!-- sinmonto does not accept external code contributions; pull requests are
+     opened by the maintainer. Report bugs and ask questions in an issue. -->
 
-## Type de changement
-- [ ] Correction de bug
-- [ ] Documentation uniquement
-- [ ] Comportement / API (décrire l'impact ci-dessous)
-- [ ] Scaffolding / outillage
+## Summary
+Describe the change and its scope. Link the issue when applicable.
+
+## Type of change
+- [ ] Bug fix
+- [ ] Documentation only
+- [ ] Observable behavior or public API
+- [ ] Tooling or packaging
+
+## Contract impact
+- [ ] No observable contract change
+- [ ] Public contract change, described below
 
 ## Checklist
-- [ ] J'ai lu `docs/constitution-finale.md` §2 et cette PR ne contredit
-      aucune des 10 décisions verrouillées.
-- [ ] Tests concernés lancés localement (`python3 -m sinmonto._...`, voir
-      `CONTRIBUTING.md`), tous verts.
-- [ ] `python3 examples/end_to_end.py` passe.
-- [ ] Aucun import direct hors `from sinmonto import ...` (surface
-      `sinmonto.__all__` uniquement).
-- [ ] Doc mise à jour si le comportement observable change (`README.md`,
-      `CHANGELOG.md`, ou `docs/`).
+- [ ] Relevant tests pass: `python3 tests/run_all.py`
+- [ ] `python3 examples/end_to_end.py` passes
+- [ ] Public imports use `from sinmonto import ...`, not internal modules
+- [ ] Public documentation is updated for observable changes
+- [ ] Limitations and migration impact are described where relevant
 
-## Impact sur la surface publique
-- [ ] Aucun changement de contrat public
-- [ ] Changement de contrat public — expliqué ci-dessous
-
-## Notes pour la revue
+## Notes for review

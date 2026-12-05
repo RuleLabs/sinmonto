@@ -1,10 +1,17 @@
 name: publish to PyPI
 
-# Déclenchement manuel uniquement (bouton "Run workflow") -- une publication
-# PyPI ne peut pas être annulée une fois faite, mieux vaut un geste explicite
-# à chaque fois plutôt qu'un déclenchement automatique sur un push ou un tag.
+# Manual trigger only ("Run workflow" button): a PyPI release cannot be
+# undone once made, so an explicit action each time is safer than an
+# automatic trigger on a push or a tag.
 on:
   workflow_dispatch:
+
+# Trusted publishing (OpenID Connect): PyPI trusts this workflow of this
+# repository and issues a short-lived upload token for each run. No API
+# token is stored in the repository secrets.
+permissions:
+  contents: read
+  id-token: write
 
 jobs:
   publish:
@@ -18,7 +25,8 @@ jobs:
           python-version: "3.12"
 
       - name: Install build tools
-        run: pip install build twine
+        # twine 7.0 or later supports trusted publishing.
+        run: pip install build "twine>=7.0"
 
       - name: Build sdist + wheel
         run: python -m build
@@ -26,8 +34,5 @@ jobs:
       - name: Check artifacts before upload
         run: twine check dist/*
 
-      - name: Publish to PyPI
-        env:
-          TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
-        run: twine upload dist/*
+      - name: Publish to PyPI (trusted publishing)
+        run: twine upload --non-interactive dist/*

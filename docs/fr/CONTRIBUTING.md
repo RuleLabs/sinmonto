@@ -2,116 +2,62 @@
 
 *[English version](../../CONTRIBUTING.md)*
 
-Merci de t'intéresser à `sinmonto` (*Sɛ́n mɔto*, fon pour « moteur de règle »).
-
-Ce projet a été développé en solo depuis un téléphone (Termux, Android — pas
-de PC), avec une gouvernance multi-IA inhabituelle : les décisions
-architecturales passent par des revues croisées documentées, pas par une
-seule opinion. Une contribution externe est bienvenue, dans ce cadre.
+Merci de vous intéresser à `sinmonto` (*Sɛ́n mɔto*, fon pour « moteur de
+règle »). Le projet est maintenu par son auteur et **n'accepte pas de
+contribution de code** : les pull requests et correctifs venus de l'extérieur
+ne sont pas fusionnés. Les signalements de bugs et les questions sont les
+bienvenus sous forme d'issues GitHub.
 
 ## Avant de commencer
 
-1. Lis [`README.md`](README.md) — usage et limitations connues.
-2. Lis [`docs/constitution-finale.md`](../constitution-finale.md) §2 — les
-   **10 décisions architecturales verrouillées**. Elles ne se redébattent pas
-   dans une issue ou une PR. Si une impossibilité technique réelle apparaît
-   en implémentant (pas en théorie), signale-la explicitement — ne la
-   contourne pas en silence.
-3. Si tu touches au noyau : [`AGENTS.md`](../../AGENTS.md) pour les conventions de
-   code et la routine de vérification exacte.
+1. Lisez [`README.md`](README.md) pour l'installation et les limites connues.
+2. Lisez [`docs/fr/core-spec.md`](./core-spec.md) pour le contrat observable du
+   Core et la surface publique.
+3. Pour les détails d'implémentation, lisez [`AGENTS.md`](../../AGENTS.md) et,
+   selon le sujet, [`docs/fr/production.md`](./production.md).
 
-## Les 10 décisions verrouillées
+## Invariants du Core
 
-1. Pas de réseau Rete complet — indexation alpha légère uniquement.
-2. `Context` mutable pendant un cycle d'évaluation, figé en `FrozenContext`
-   immuable à la fin (`commit()`).
-3. `Signal` (déclencheur) et `Fact` (information) sont deux types distincts.
-4. Effects-as-data : aucune règle n'exécute d'effet de bord — elle retourne
-   des `Effect` décrits, un exécuteur séparé les applique.
-5. Explicabilité native — chaque condition, vraie ou fausse, doit être
-   traçable.
-6. Pas de durabilité multi-jours dans le cœur (`ContextStore`/`FactStore`
-   abstraits, implémentations mémoire par défaut).
-7. Temps injecté (`Clock`), jamais `time.time()` dans le moteur.
+1. Pas de réseau Rete complet ; l'indexation alpha reste légère.
+2. Le contexte est mutable pendant un cycle, puis gelé au commit ; ce n'est
+   pas une structure de données persistante.
+3. `Signal` et `Fact` sont deux types distincts.
+4. Les règles décrivent des effets sous forme de données ; un exécuteur externe
+   les applique.
+5. Les conditions évaluées sont représentées dans la trace.
+6. Le Core ne fournit pas de persistance sur plusieurs jours ; les stores par
+   défaut sont en mémoire.
+7. Le temps est injecté via `Clock`.
 8. `engine.compile()` verrouille la configuration.
-9. `__slots__` sur les objets internes chauds — jamais sur le `payload`
-   utilisateur.
-10. Protocole `Evaluable` commun, classes distinctes qui l'implémentent.
+9. Les payloads utilisateur ne sont pas contraints par `__slots__`.
+10. Le protocole `Evaluable` ne remplace pas les types métier distincts.
 
-## Le filtre v1.0
-
-Avant de proposer une fonctionnalité : *« est-ce que ça rapproche réellement
-la v1.0, ou est-ce qu'on rêve d'une fonctionnalité qui n'a peut-être jamais
-besoin d'exister maintenant ? »* Si c'est la seconde réponse, l'idée a sa
-place dans [`docs/roadmap-vision.md`](../roadmap-vision.md), pas dans le
-noyau tout de suite.
-
-## Installer et lancer les tests
+## Installer et tester
 
 ```bash
-git clone https://github.com/RuleLabs/sinmonto.git
-cd sinmonto
-pip install -e .
-```
-
-Zéro dépendance de runtime ni de test — pas de `pytest`. Les tests vivent
-dans `tests/`, séparés du code source. Depuis la racine du dépôt :
-
-```bash
+python -m pip install .
 python3 tests/run_all.py
 python3 examples/end_to_end.py
 ```
 
-*(`./scripts/test_all.sh` fait tourner les deux en une commande.)*
+Le Core n'a aucune dépendance tierce à l'exécution. Les tests utilisent le
+runner de la bibliothèque standard ; `pytest` n'est pas requis.
 
-Pour déboguer un seul module : `python3 tests/run_all.py test_core`.
+## Signaler un bug ou proposer un changement
 
-Les fichiers de `tests/` importent `sinmonto` normalement (`pip install -e .`
-rend ça possible) ; `tests/run_all.py` ajoute aussi la racine du dépôt à
-`sys.path` en secours si l'install éditable a été oubliée. Un échec sort
-avec un code non nul (`os._exit(1)`), exploitable en CI.
+Ouvrez une issue GitHub. Un bon rapport indique le comportement attendu, le
+comportement observé, un reproducer minimal et la sortie des tests concernés.
 
-## Comment proposer un changement
-
-**Typo, lien cassé, correction de doc** — PR directe, pas besoin d'issue.
-
-**Correction de bug** — Ouvre une issue courte (comportement attendu vs
-observé, comment reproduire, sortie du mini-runner si pertinent). Une PR
-peut suivre immédiatement si tu as déjà le correctif.
-
-**Évolution architecturale** (nouvelle fonctionnalité, changement de
-comportement, nouvelle primitive) — Ouvre une issue d'abord. Ne commence pas
-le code avant que la direction soit validée. Ces décisions passent par le
-processus du **contrat vivant** ([`docs/contrat-vivant-gabarit.md`](../contrat-vivant-gabarit.md)) :
-mission écrite, revues croisées, rapport structuré, synthèse avant
-verrouillage. Tu peux y participer — proposer une mission, répondre à un
-rapport — mais la décision finale revient au mainteneur.
-
-### Ce qu'on attend dans une PR
-- Un changement net, un périmètre clair — pas de refonte cachée dans un
-  patch de trois lignes.
-- Les tests concernés lancés localement, et `examples/end_to_end.py`.
-- La doc mise à jour (`README.md`, `CHANGELOG.md`, ou `docs/`) si le
-  comportement visible change.
-- Aucun import direct depuis un module interne (`from sinmonto._core import
-  Fact`) — seule la surface `sinmonto.__all__` (37 noms) est garantie.
-
-## Le ton attendu
-
-[`docs/journal-integration.md`](../journal-integration.md) documente
-honnêtement les bugs, les fausses pistes et les erreurs de revue — la
-tienne y compris, le cas échéant. Ce n'est pas une gêne à cacher, c'est une
-valeur du projet. *« J'ai d'abord essayé X, ça ne marchait pas parce que Y,
-j'ai finalement opté pour Z »* est un format de description de PR
-parfaitement valide ici — préférable à un historique lissé.
-
-## Revue
-
-Le dépôt est géré en solo, en preview 0.x. Le délai de réponse peut varier
-selon la disponibilité du mainteneur (depuis son téléphone). Pas d'exigence
-de SLA ; un ping poli après deux semaines sans nouvelles est bienvenu.
+- Une proposition qui change un comportement observable ou l'API doit nommer
+  le contrat public touché.
+- Les fonctionnalités hors du périmètre de la release sont décidées par le
+  mainteneur.
+- Dans les exemples, utilisez les noms publics exportés depuis `sinmonto`,
+  pas les modules internes comme `sinmonto._core`.
+- Ne signalez pas une faille de sécurité dans une issue publique : suivez
+  [`SECURITY.md`](SECURITY.md).
 
 ## Licence
 
-En contribuant, tu acceptes que ta contribution soit publiée sous la licence
-du projet : [Apache License 2.0](../../LICENSE).
+`sinmonto` est publié sous licence Apache 2.0 ; voir
+[`LICENSE`](../../LICENSE).

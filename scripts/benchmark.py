@@ -1,11 +1,11 @@
-"""Benchmark rc4 — python3 scripts/benchmark.py (depuis la racine du dépôt).
+"""Benchmark — python3 scripts/benchmark.py (depuis la racine du dépôt).
 
-Écrit par Grok (audit adversarial + benchmark rc4, 2026-09), adapté ici
+Écrit par Grok (audit adversarial et benchmark, 2026-09), adapté ici
 uniquement pour des chemins portables (racine du dépôt déduite du fichier
-plutôt qu'un chemin absolu de sandbox). Logique de mesure inchangée. Les
-chiffres de docs/benchmark-rc4.md viennent d'une exécution de CE script
-sur le rc4 corrigé (après les 4 bugs + le fix deque trouvés en revue
-adversariale) — pas de la première exécution pré-correctifs.
+plutôt qu'un chemin absolu de sandbox). Logique de mesure inchangée depuis.
+Le script écrit benchmark_results.json avec son environnement. Les chiffres
+de docs/benchmarks/latest.md viennent de ce script : médiane de 15
+exécutions sur le code de la version, appariées à la version précédente.
 """
 
 from __future__ import annotations

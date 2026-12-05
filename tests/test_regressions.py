@@ -1,7 +1,7 @@
-"""Tests de non-régression — bugs trouvés en revue croisée multi-IA (rc2/rc3).
+"""Tests de non-régression — bugs trouvés en revue croisée multi-IA (2026-08).
 
 Chaque test porte en commentaire le bug d'origine et, quand c'est connu,
-qui l'a trouvé. Voir docs/journal-integration.md pour le récit complet.
+qui l'a trouvé. Voir CHANGELOG.md pour le récit complet.
 Ce fichier est la chronologie vivante de ce qui a déjà cassé — un nouveau
 contributeur peut le lire sans passer par 500 lignes de journal.
 """
@@ -55,7 +55,7 @@ def test_fact_payload_defensive_copy() -> None:
 def test_fact_payload_defensive_copy_is_deep() -> None:
     """La première copie défensive était superficielle (dict()) — une valeur
     imbriquée mutée après coup passait encore. Trouvé par ChatGPT/Grok
-    au tour rc2 -> rc3."""
+    au second tour de revue croisée (2026-08)."""
     original = {"items": [1, 2, 3]}
     f = Fact(
         fact_id=uuid.uuid4(), entity_id="user:1", fact_type="t",
@@ -66,7 +66,7 @@ def test_fact_payload_defensive_copy_is_deep() -> None:
 
 
 def test_effect_payload_is_protected() -> None:
-    """Effect.payload n'avait aucune protection avant rc3 (ni copie, ni
+    """Effect.payload n'avait aucune protection à l'origine (ni copie, ni
     MappingProxyType) — trouvé par Grok."""
     original = {"reason": "x", "nested": [1, 2]}
     e = Effect(effect_type="ALERT", payload=original, rule_id="r1")
@@ -304,7 +304,7 @@ def test_reload_of_previous_context_is_deep_copied() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Revue adversariale — Grok, benchmark rc4 (2026-09)
+# Revue adversariale — Grok, benchmark croisé (2026-09)
 # --------------------------------------------------------------------------- #
 
 def test_alpha_index_not_condition_matches_on_absent_field() -> None:
@@ -314,9 +314,9 @@ def test_alpha_index_not_condition_matches_on_absent_field() -> None:
     devenait candidate QUE si "vip" est présent, donc n'était jamais
     évaluée dans exactement le cas où elle doit matcher. Silencieux :
     evaluation_order restait vide, aucune erreur. Violation du contrat
-    d'AlphaIndex (constitution-noyau.md §4 : "un sur-ensemble de
+    d'AlphaIndex (docs/core-spec.md : "un sur-ensemble de
     candidates, jamais un sous-ensemble"). Trouvé par Grok (test
-    adversarial, benchmark rc4)."""
+    adversarial, benchmark croisé, 2026-09)."""
     engine = DecisionEngine()
     engine.add_rule(Rule(
         "not_vip", priority=1, condition=~(Field("vip") == True),
@@ -337,7 +337,7 @@ def test_fact_store_duplicate_fact_id_does_not_corrupt_eviction() -> None:
     _facts, et query() levait KeyError — sur n'importe quelle entité, pas
     seulement celle du doublon, puisque query() résout `self._facts[fid]`
     avant de filtrer par entity_id. Trouvé par Grok (test adversarial,
-    benchmark rc4)."""
+    benchmark croisé, 2026-09)."""
     store = InMemoryFactStore(max_facts=3)
     dup = Fact(fact_id=uuid.uuid4(), entity_id="e1", fact_type="t", _payload={}, timestamp=Decimal("0"))
     store.append(dup)
@@ -353,7 +353,7 @@ def test_json_encoder_handles_non_utf8_bytes() -> None:
     UnicodeDecodeError sur des octets qui ne sont pas du texte UTF-8 valide
     (données binaires arbitraires, ex. un blob chiffré). base64 encode
     n'importe quelle séquence d'octets sans jamais lever. Trouvé par Grok
-    (test adversarial, benchmark rc4)."""
+    (test adversarial, benchmark croisé, 2026-09)."""
     non_utf8 = b"\xff\xfe\x00\x01"
     encoded = json.dumps({"blob": non_utf8}, cls=_EngineJSONEncoder)
     parsed = json.loads(encoded)

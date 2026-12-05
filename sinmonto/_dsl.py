@@ -2,7 +2,7 @@
 indexables et composables par surcharge d'opérateurs. Rule — implémentation
 concrète de Evaluable utilisée par le DSL. @rule — décorateur d'enregistrement.
 
-Implémenté par Gemini (mission constitution-noyau.md §5), intégré avec une
+Implémenté par Gemini (mission docs/core-spec.md), intégré avec une
 correction : EvaluationResult transporte désormais `condition_trace`
 (l'arbre réel produit par .evaluate()) et non plus `condition_results`
 (un champ plat, hérité d'avant l'introduction de ConditionTrace en arbre —
@@ -14,7 +14,10 @@ de sinmonto/.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping as MappingABC
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Callable, Sequence
 
 from ._core import Effect, EvaluationResult, Fact, Signal
@@ -36,8 +39,113 @@ def _to_condition(val: Any) -> "FieldCondition | CompositeCondition":
     raise TypeError(f"Expected FieldCondition or CompositeCondition, got {type(val).__name__}")
 
 
+_ADDRESS_RE = re.compile(r" at 0x[0-9a-fA-F]+")
+
+# Fast path conservateur : seuls les types exacts dont repr() ne peut pas
+# introduire une adresse mémoire ni être réécrit par _ADDRESS_RE.
+_STABLE_REPR_PRIMITIVES = frozenset((type(None), bool, int, float, complex))
+
+# Références dont la description de trace peut être calculée une seule fois :
+# types exacts immuables, dont _stable_repr ne dépend que de la valeur.
+_IMMUTABLE_REFERENCE_LEAVES = frozenset(
+    (type(None), bool, int, float, complex, str, bytes, Decimal)
+)
+
+
+def _is_immutable_reference(value: Any) -> bool:
+    """Vrai si value ne peut pas changer après la construction de la condition.
+
+    Parcours itératif : aucune RecursionError, quelle que soit l'imbrication.
+    """
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        item_type = type(item)
+        if item_type in _IMMUTABLE_REFERENCE_LEAVES:
+            continue
+        if item_type is tuple or item_type is frozenset:
+            pending.extend(item)
+            continue
+        return False
+    return True
+
+
+def _type_name(value: Any) -> str:
+    value_type = type(value)
+    return f"{value_type.__module__}.{value_type.__qualname__}"
+
+
+def _stable_sort_key(value: Any) -> tuple[str, str]:
+    """Clé indépendante de l'ordre de hash et des adresses mémoire."""
+    return (_type_name(value), _stable_repr(value))
+
+
+def _stable_repr(value: Any, _path: set[int] | None = None) -> str:
+    """Représentation stable des références inscrites dans une trace.
+
+    Les conteneurs sont parcourus récursivement ; les ensembles et mappings
+    sont triés par représentation canonique. Une feuille opaque utilisant
+    object.__repr__ est décrite par son nom de classe, jamais par son adresse.
+    """
+    value_type = type(value)
+    if value_type in _STABLE_REPR_PRIMITIVES:
+        return repr(value)
+
+    if _path is None:
+        _path = set()
+
+    is_mapping = isinstance(value, MappingABC)
+    is_list = isinstance(value, list)
+    is_tuple = isinstance(value, tuple)
+    is_set = isinstance(value, set)
+    is_frozenset = isinstance(value, frozenset)
+    is_container = is_mapping or is_list or is_tuple or is_set or is_frozenset
+
+    if is_container:
+        object_id = id(value)
+        if object_id in _path:
+            return "<cycle>"
+        _path.add(object_id)
+        try:
+            if is_mapping:
+                items = [
+                    (_stable_repr(key, _path), _stable_repr(item, _path))
+                    for key, item in value.items()
+                ]
+                items.sort()
+                return "{" + ", ".join(
+                    f"{key}: {item}" for key, item in items
+                ) + "}"
+
+            if is_list:
+                items = [_stable_repr(item, _path) for item in value]
+                return "[" + ", ".join(items) + "]"
+
+            if is_tuple:
+                items = [_stable_repr(item, _path) for item in value]
+                body = ", ".join(items)
+                if len(items) == 1:
+                    body += ","
+                return "(" + body + ")"
+
+            items = sorted(value, key=_stable_sort_key)
+            rendered = [_stable_repr(item, _path) for item in items]
+            body = ", ".join(rendered)
+            if is_frozenset:
+                return "frozenset({" + body + "})"
+            if not rendered:
+                return "set()"
+            return "{" + body + "}"
+        finally:
+            _path.remove(object_id)
+
+    if value_type.__repr__ is object.__repr__:
+        return f"<{value_type.__name__}>"
+    return _ADDRESS_RE.sub(" at <adresse>", repr(value))
+
+
 class Field:
-    """Représente une référence de champ dans le payload d'un Fact."""
+    """Reference to a field of a Fact payload."""
 
     __slots__ = ("name",)
 
@@ -64,16 +172,34 @@ class Field:
 
     __hash__ = None  # Field.__eq__ est détourné — non hashable, assumé (§5)
 
-    def in_(self, values: Sequence[Any]) -> "FieldCondition":
+    def in_(
+        self, values: Sequence[Any] | set[Any] | frozenset[Any]
+    ) -> "FieldCondition":
+        if isinstance(values, (set, frozenset)):
+            values = sorted(values, key=_stable_sort_key)
         return FieldCondition(self.name, "in", tuple(values))
 
 
 _VALID_OPERATORS = frozenset({"eq", "ne", "neq", "gt", "ge", "gte", "lt", "le", "lte", "in"})
 
 
+class _DescriptionSlot:
+    """Slot de cache de FieldCondition, hors des champs dataclass.
+
+    Ni __init__ ni __getstate__ n'y touchent : la construction ne paie rien
+    (suite B4 compile), fields()/asdict()/repr/égalité/hash restent ceux
+    d'avant 0.1.0, et une copie ou un pickle repart sans cache. Non
+    initialisé tant que la condition n'a pas été évaluée ; ensuite la
+    description mémoïsée, ou None si la référence est mutable (rendue à
+    chaque évaluation).
+    """
+
+    __slots__ = ("_description",)
+
+
 @dataclass(frozen=True, slots=True)
-class FieldCondition:
-    """Condition élémentaire appliquée à une propriété d'un Fact."""
+class FieldCondition(_DescriptionSlot):
+    """Elementary condition on one field of a Fact."""
 
     field_name: str
     operator: str
@@ -82,14 +208,13 @@ class FieldCondition:
     def __post_init__(self) -> None:
         # Avant : un opérateur inconnu (ex. faute de frappe "gtt") ne levait
         # jamais rien, nulle part — evaluate() retournait juste False en
-        # silence, pour toujours. Contraire à "fail loud" (constitution-
-        # finale.md). Validé ici, au moment le plus tôt possible — avant même
-        # add_rule()/compile(). Trouvé en revue croisée (ChatGPT, Qwen,
-        # Kimi) — 2026-08.
+        # silence, pour toujours. Contraire à "fail loud". Validé ici, au
+        # moment le plus tôt possible — avant même add_rule()/compile().
+        # Trouvé en revue croisée (ChatGPT, Qwen, Kimi) — 2026-08.
         if self.operator not in _VALID_OPERATORS:
             raise InvalidConditionError(
-                f"Opérateur FieldCondition inconnu: {self.operator!r}. "
-                f"Attendu l'un de: {sorted(_VALID_OPERATORS)}"
+                f"Unknown FieldCondition operator: {self.operator!r}. "
+                f"Expected one of: {sorted(_VALID_OPERATORS)}"
             )
 
     def __and__(self, other: Any) -> "CompositeCondition":
@@ -102,9 +227,29 @@ class FieldCondition:
         return CompositeCondition("not", (self,))
 
     def evaluate(self, fact: Fact | None) -> ConditionTrace:
-        """Évalue la condition sur le fait fourni. Si fact est None ou si la
-        clé est absente, retourne False sans exception."""
-        desc = f"{self.field_name} {self.operator} {self.reference!r}"
+        """Evaluate the condition on the given fact. If fact is None or the
+        field is missing, return False without raising."""
+        try:
+            desc = self._description
+        except AttributeError:
+            # Première évaluation. La description ne dépend que de
+            # field_name, operator et reference : si les trois sont immuables,
+            # elle ne changera plus et peut être mémoïsée. Course bénigne
+            # entre threads : tous écrivent la même valeur.
+            desc = (
+                f"{self.field_name} {self.operator} "
+                f"{_stable_repr(self.reference)}"
+            )
+            cacheable = type(self.field_name) is str and _is_immutable_reference(
+                self.reference
+            )
+            object.__setattr__(self, "_description", desc if cacheable else None)
+        else:
+            if desc is None:
+                desc = (
+                    f"{self.field_name} {self.operator} "
+                    f"{_stable_repr(self.reference)}"
+                )
 
         if fact is None or self.field_name not in fact.payload:
             return ConditionTrace(
@@ -142,7 +287,7 @@ _VALID_KINDS = frozenset({"and", "or", "not"})
 
 @dataclass(frozen=True, slots=True)
 class CompositeCondition:
-    """Combinaison booléenne (AND, OR, NOT) de conditions."""
+    """Boolean combination (AND, OR, NOT) of conditions."""
 
     kind: str
     children: tuple["FieldCondition | CompositeCondition", ...]
@@ -152,11 +297,18 @@ class CompositeCondition:
         # evaluate() — trop tard, après add_rule()/compile(). Validé ici
         # pour un vrai fail-loud à la construction. Trouvé en revue croisée
         # (Qwen) — 2026-08.
-        if self.kind.lower() not in _VALID_KINDS:
+        kind = self.kind.lower()
+        if kind not in _VALID_KINDS:
             raise InvalidConditionError(
-                f"Kind de condition composite inconnu: {self.kind!r}. "
-                f"Attendu l'un de: {sorted(_VALID_KINDS)}"
+                f"Unknown composite condition kind: {self.kind!r}. "
+                f"Expected one of: {sorted(_VALID_KINDS)}"
             )
+        if kind == "not" and len(self.children) != 1:
+            raise InvalidConditionError(
+                "NOT requires exactly one child; "
+                f"got {len(self.children)}"
+            )
+        object.__setattr__(self, "kind", kind)
 
     def __and__(self, other: Any) -> "CompositeCondition":
         return CompositeCondition("and", (self, _to_condition(other)))
@@ -168,8 +320,8 @@ class CompositeCondition:
         return CompositeCondition("not", (self,))
 
     def evaluate(self, fact: Fact | None) -> ConditionTrace:
-        """Évalue l'arbre de conditions. Court-circuit sur AND et OR : les
-        branches non évaluées n'apparaissent pas dans children."""
+        """Evaluate the condition tree. AND and OR short-circuit: branches that
+        are not evaluated do not appear in children."""
         kind_lower = self.kind.lower()
 
         if kind_lower == "and":
@@ -214,7 +366,7 @@ class CompositeCondition:
 
 
 class Rule:
-    """Implémentation standard du protocole Evaluable pour les règles DSL."""
+    """Standard implementation of the Evaluable protocol for DSL rules."""
 
     __slots__ = ("rule_id", "priority", "condition", "action")
 
@@ -272,9 +424,9 @@ class Rule:
                         context_delta.update(item)
                     else:
                         raise InvalidEffectError(
-                            f"Élément non reconnu dans le retour de l'action "
+                            f"Unrecognized item in the action result of rule "
                             f"'{self.rule_id}': {type(item).__name__}. "
-                            "Attendu Effect, Signal ou dict."
+                            "Expected Effect, Signal or dict."
                         )
             else:
                 # Avant : un retour non reconnu (int, str, EvaluationResult
@@ -286,9 +438,9 @@ class Rule:
                 # voie de mutation qui contourne la trace construite plus
                 # haut. Trouvé en revue croisée (ChatGPT, Qwen) — 2026-08.
                 raise InvalidEffectError(
-                    f"Retour d'action non reconnu pour la règle "
-                    f"'{self.rule_id}': {type(res).__name__}. Attendu None, "
-                    "Effect, Signal, dict, ou une liste/tuple de ceux-ci."
+                    f"Unrecognized action result for rule "
+                    f"'{self.rule_id}': {type(res).__name__}. Expected None, "
+                    "Effect, Signal, dict, or a list/tuple of these."
                 )
 
         return EvaluationResult(
@@ -308,12 +460,12 @@ def rule(
     condition: "FieldCondition | CompositeCondition | None" = None,
     engine: Any | None = None,
 ) -> Any:
-    """Décorateur d'enregistrement de règle pour le DecisionEngine.
+    """Decorator that registers a rule with a DecisionEngine.
 
-    API supportée :
-      - @rule(name="mon_nom", priority=10, condition=cond)
-      - @rule("mon_id", priority=10, condition=cond, engine=engine)
-      - @rule (sans arguments, utilise le nom de la fonction)
+    Supported forms:
+      - @rule(name="my_name", priority=10, condition=cond)
+      - @rule("my_id", priority=10, condition=cond, engine=engine)
+      - @rule (no arguments: uses the function name)
     """
 
     def _register(r: Rule) -> None:

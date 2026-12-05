@@ -1,30 +1,35 @@
 ---
-name: Rapport de bug
-about: Signaler un comportement incorrect du moteur
+name: Bug report
+about: Report incorrect behavior of the engine
 title: "[bug] "
 labels: bug
 ---
 
-## Comportement attendu
+## Expected behavior
 
-## Comportement observé
+## Observed behavior
 
-## Reproduire
+## Reproduce
 
 ```python
-# le plus petit exemple possible qui démontre le problème
+# the smallest possible example that shows the problem
 ```
 
-## Environnement
-- Version de `sinmonto` (`sinmonto.__version__`) :
-- Python (`python3 --version`) :
-- OS / environnement (Termux, Linux, macOS...) :
+## Environment
+- `sinmonto` version (`sinmonto.__version__`):
+- Python (`python3 --version`):
+- OS / environment (Termux, Linux, macOS...):
 
-## Sortie du mini-runner (si pertinent)
-Colle ici la sortie de `python3 -m sinmonto._<module>` ou de la trace
-d'erreur complète.
+## Error trace or test output (if relevant)
+Paste the full error trace here, or the output of
+`python3 tests/run_all.py` run from a clone of the repository.
 
 ## Note
-Preview `0.x` : certaines limitations sont **volontaires**, pas des bugs —
-signaux dérivés non traités, `duration_ms` à zéro, etc. Vérifie la section
-« Limitations connues » du [`README.md`](../README.md) avant d'ouvrir.
+Some limitations are **intentional** and documented with the test that shows
+them (`duration_ms` at zero, non-persistent in-memory stores, etc.).
+Check the "Known limitations" section of the
+[README](https://github.com/RuleLabs/sinmonto/blob/main/README.md#known-limitations)
+and section 8 of
+[`docs/core-spec.md`](https://github.com/RuleLabs/sinmonto/blob/main/docs/core-spec.md)
+before opening. Do not report a security vulnerability here: follow
+[`SECURITY.md`](https://github.com/RuleLabs/sinmonto/blob/main/SECURITY.md).

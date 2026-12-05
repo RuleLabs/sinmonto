@@ -1,25 +1,29 @@
 ---
-name: Demande de fonctionnalité
-about: Proposer une évolution
+name: Feature request
+about: Propose an evolution of Sinmonto
 title: "[feat] "
 labels: enhancement
 ---
 
-## Le problème ou le besoin
-Quel cas d'usage manque aujourd'hui (fintech, fraude, IoT, e-commerce...) ?
+## Problem or use case
+What concrete use case is missing?
 
-## Solution proposée
-Décris ce que tu aimerais voir, de préférence en termes d'API ou de
-comportement observable.
+## Proposed solution
+Describe the desired public behavior or API without prescribing an internal
+implementation prematurely.
 
-## Le filtre v1.0
-Est-ce que ça rapproche réellement la v1.0, ou est-ce un besoin qui peut
-attendre ? (Si c'est la seconde réponse, ce n'est pas un problème — ça a
-sa place dans `docs/roadmap-vision.md` plutôt que dans le code immédiat.)
+## Fit for this release
+Does the proposal fit the current release scope? If not, explain why it
+should be considered later rather than added immediately.
 
-## Alignement avec la constitution
-- [ ] Cette proposition respecte les 10 décisions verrouillées (`docs/constitution-finale.md` §2)
-- [ ] Elle n'ajoute aucune dépendance externe au noyau
-- [ ] Elle reste explicable (traçable dans `ConditionTrace`/`DecisionTrace`)
+## Contract and constraints
+- [ ] I checked `docs/core-spec.md` and the proposal does not contradict the
+      documented Core contract.
+- [ ] The proposal keeps the runtime Core free of third-party dependencies.
+- [ ] The behavior remains explainable through `ConditionTrace` and
+      `DecisionTrace` where applicable.
 
-## Alternatives envisagées
+## Alternatives considered
+
+## Summary
+Describe the intended result in a few sentences.

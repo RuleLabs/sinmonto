@@ -4,7 +4,7 @@ Ne dépend que de la stdlib. Les annotations vers EvaluationContext et
 DecisionTrace (définis dans _context.py et _trace.py) restent volontairement
 non importées : `from __future__ import annotations` les rend paresseuses,
 ce qui évite un cycle d'import (_context.py a besoin de Fact, défini ici).
-Voir constitution-noyau.md §11 — c'est exactement le "Piège 1" que Kimi a
+Voir docs/core-spec.md — c'est exactement le "Piège 1" que Kimi a
 signalé lors de la revue Q6.
 
 Les tests pour ce module sont dans tests/test_core.py et
@@ -21,18 +21,19 @@ import json
 from dataclasses import dataclass
 from decimal import Decimal
 from types import MappingProxyType
+from collections.abc import Mapping as _MappingABC
 from typing import Any, Mapping, Protocol
 from uuid import UUID
 
 
 class Clock(Protocol):
-    """Temps injecté. Jamais time.time() appelé directement dans le moteur."""
+    """Injected time. The engine never calls time.time() directly."""
 
     def now(self) -> Decimal: ...
 
 
 class ManualClock:
-    """Horloge manuelle — pour les tests et le futur replay."""
+    """Manually driven clock, for tests and for recomputing past decisions."""
 
     __slots__ = ("_current",)
 
@@ -46,10 +47,178 @@ class ManualClock:
         self._current = value
 
 
+
+_ATOMIC = (str, int, float, bool, bytes, type(None), Decimal, UUID)
+
+
+def _immutable(self, *args, **kwargs):
+    raise TypeError(
+        f"{type(self).__name__} is immutable: copy it with dict(...) / list(...) "
+        "before modifying it"
+    )
+
+
+class _FrozenMap(dict):
+    """Read-only dict: any mutation raises TypeError."""
+
+    __slots__ = ("_h",)  # hauteur mémoïsée, voir _height (finding C6)
+    __setitem__ = __delitem__ = __ior__ = _immutable
+    clear = pop = popitem = setdefault = update = _immutable
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce__(self):
+        return (_FrozenMap, (dict(self),))
+
+
+class _FrozenList(list):
+    """Read-only list: any mutation raises TypeError."""
+
+    __slots__ = ("_h",)
+    __setitem__ = __delitem__ = __iadd__ = __imul__ = _immutable
+    append = extend = insert = remove = pop = clear = sort = reverse = _immutable
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce__(self):
+        return (_FrozenList, (list(self),))
+
+
+class _FrozenSet(frozenset):
+    """frozenset made from a set; it becomes a set again when thawed."""
+
+    __slots__ = ("_h",)
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+# Profondeur maximale d'une valeur gelée (finding C6, audit A2, 2026-12-05) :
+# nombre de conteneurs imbriqués (dict, list, tuple, set, frozenset), le
+# conteneur de plus haut niveau compris. Avant : RecursionError à un seuil
+# qui dépendait de la pile de l'appelant (sous 800 niveaux, et moins quand
+# l'appelant avait déjà une pile profonde). Une borne
+# fixe rend le refus déterministe, et tout ce qui relit une valeur gelée
+# (dégel, trace, JSON) reste loin de la limite de récursion de Python.
+_MAX_DEPTH = 100
+
+_TOO_DEEP = (
+    f"structure too deep: at most {_MAX_DEPTH} levels of nested containers "
+    "(dict, list, tuple, set, frozenset) in a payload or a context"
+)
+
+
+def _height(v) -> int:
+    """Hauteur d'une valeur déjà gelée (0 pour une feuille). Bornée par
+    _MAX_DEPTH par construction ; mémoïsée sur les conteneurs gelés, qui
+    sont immuables."""
+    t = type(v)
+    if t is _FrozenMap or t is _FrozenList or t is _FrozenSet:
+        try:
+            return v._h
+        except AttributeError:
+            pass
+        h = 1 + max(map(_height, v.values() if t is _FrozenMap else v), default=0)
+        v._h = h
+        return h
+    if t is tuple or t is frozenset:
+        return 1 + max(map(_height, v), default=0)
+    return 0
+
+
+def _freeze(v, _path=None):
+    """Gel profond : conteneurs gelés récursivement, feuilles copiées.
+    Une structure qui se contient elle-même lève ValueError (acceptée avant 0.1.0),
+    de même qu'une structure de plus de _MAX_DEPTH niveaux (finding C6)."""
+    if isinstance(v, _ATOMIC):
+        return v
+    t = type(v)
+    if t is _FrozenMap or t is _FrozenList or t is _FrozenSet:
+        # Déjà gelé, donc déjà borné ; imbriqué dans un nouveau conteneur, sa
+        # hauteur s'ajoute à la profondeur courante.
+        if _path and len(_path) + _height(v) > _MAX_DEPTH:
+            raise ValueError(_TOO_DEEP)
+        return v
+    is_map = isinstance(v, _MappingABC)
+    is_list = isinstance(v, list)
+    is_set = isinstance(v, set)
+    if not (is_map or is_list or is_set or t is tuple or t is frozenset):
+        try:
+            return copy.deepcopy(v)
+        except RecursionError:
+            raise ValueError(
+                "opaque value too deep to be copied: "
+                f"{type(v).__name__}"
+            ) from None
+    if _path is None:
+        _path = set()
+    k = id(v)
+    if k in _path:
+        raise ValueError(
+            "cyclic structure not supported: a payload or a context "
+            "cannot contain itself"
+        )
+    # _path contient exactement les conteneurs au-dessus de v.
+    if len(_path) >= _MAX_DEPTH:
+        raise ValueError(_TOO_DEEP)
+    _path.add(k)
+    try:
+        if is_map:
+            return _FrozenMap((key, _freeze(x, _path)) for key, x in v.items())
+        if is_list:
+            return _FrozenList([_freeze(x, _path) for x in v])
+        if t is tuple:
+            return tuple(_freeze(x, _path) for x in v)
+        if is_set:
+            return _FrozenSet(_freeze(x, _path) for x in v)
+        return frozenset(_freeze(x, _path) for x in v)
+    finally:
+        _path.discard(k)
+
+
+def _require_mapping(value: Any, owner: str) -> None:
+    """Un payload est un mapping (finding A8, audit A2, 2026-12-05) : une
+    liste ou un scalaire était accepté, puis aucune règle ne pouvait le lire
+    — non-correspondance silencieuse au lieu d'une erreur."""
+    if type(value) is dict or isinstance(value, _MappingABC):
+        return
+    raise TypeError(
+        f"{owner} must be a mapping (dict); got {type(value).__name__}"
+    )
+
+
+def _thaw(v):
+    """Inverse de _freeze : copie mutable, types d'origine rétablis."""
+    if isinstance(v, _ATOMIC):
+        return v
+    if isinstance(v, _MappingABC):
+        return {k: _thaw(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_thaw(x) for x in v]
+    if isinstance(v, set) or type(v) is _FrozenSet:
+        return {_thaw(x) for x in v}
+    if type(v) is tuple:
+        return tuple(_thaw(x) for x in v)
+    if type(v) is frozenset:
+        return frozenset(_thaw(x) for x in v)
+    return copy.deepcopy(v)
+
+
 @dataclass(frozen=True, slots=True)
 class Fact:
-    """Information contextuelle, immuable. Ne déclenche jamais une évaluation
-    par elle-même — voir Signal."""
+    """Contextual information, immutable. A fact never triggers an evaluation
+    by itself; see Signal."""
 
     fact_id: UUID
     entity_id: str
@@ -71,23 +240,21 @@ class Fact:
         # Fact qui prétend être figé mais laisse fuir ses valeurs imbriquées
         # n'est pas vraiment figé. Trouvé en re-revue (ChatGPT, Grok) —
         # 2026-08, sur le tour suivant.
-        object.__setattr__(self, "_payload", copy.deepcopy(self._payload))
+        _require_mapping(self._payload, "Fact.payload")
+        object.__setattr__(self, "_payload", _freeze(self._payload))
 
     @property
     def payload(self) -> Mapping[str, Any]:
-        return MappingProxyType(self._payload)
+        return self._payload
 
 
 @dataclass(frozen=True, slots=True)
 class Signal:
-    """Déclencheur d'un cycle d'évaluation. `fact` vaut None pour un timer.
+    """Trigger of an evaluation cycle. `fact` is None for a timer signal.
 
-    `entity_id` : dérivé automatiquement de `fact.entity_id` si non fourni et
-    qu'un `fact` est présent. Obligatoire explicitement quand `fact` est
-    `None` (signal timer) — sans quoi il n'y a aucun moyen de savoir à quelle
-    entité le signal se rapporte. Trouvé par Kimi/DeepSeek en revue : avant
-    cette correction, le moteur assignait "global" à tous les timers,
-    fusionnant silencieusement leurs contextes.
+    `entity_id` is derived from `fact.entity_id` when it is not given and a
+    `fact` is present. It is required when `fact` is None (timer signal):
+    otherwise there is no way to know which entity the signal is about.
     """
 
     signal_id: UUID
@@ -102,8 +269,8 @@ class Signal:
                 object.__setattr__(self, "entity_id", self.fact.entity_id)
             else:
                 raise ValueError(
-                    "Signal.entity_id est obligatoire quand fact est None "
-                    "(signal timer) — impossible de le déduire."
+                    "Signal.entity_id is required when fact is None "
+                    "(timer signal): it cannot be derived."
                 )
         elif self.fact is not None and self.entity_id != self.fact.entity_id:
             # entity_id explicite en désaccord avec fact.entity_id : sans ce
@@ -112,16 +279,16 @@ class Signal:
             # silencieuse entre les deux qui corrompt le contexte. Trouvé par
             # ChatGPT en revue — 2026-08.
             raise ValueError(
-                f"Signal.entity_id ({self.entity_id!r}) ne correspond pas à "
-                f"fact.entity_id ({self.fact.entity_id!r}). Utiliser le même "
-                "entity_id des deux côtés, ou ne pas le fournir pour qu'il "
-                "soit dérivé automatiquement du fact."
+                f"Signal.entity_id ({self.entity_id!r}) does not match "
+                f"fact.entity_id ({self.fact.entity_id!r}). Use the same "
+                "entity_id on both sides, or omit it so that it is derived "
+                "from the fact."
             )
 
 
 @dataclass(frozen=True, slots=True)
 class Effect:
-    """Effet de bord décrit, jamais exécuté par le moteur lui-même."""
+    """Description of a side effect. The engine never executes it."""
 
     effect_type: str
     payload: Mapping[str, Any]
@@ -135,11 +302,12 @@ class Effect:
         # imbriquées), MappingProxyType pour bloquer aussi une réaffectation
         # de clé au premier niveau après coup. Trouvé en revue croisée
         # (Grok) — 2026-08.
-        object.__setattr__(self, "payload", MappingProxyType(copy.deepcopy(self.payload)))
+        _require_mapping(self.payload, "Effect.payload")
+        object.__setattr__(self, "payload", _freeze(self.payload))
 
 
 class Evaluable(Protocol):
-    """Contrat commun implémenté par Rule, Transition (à venir)."""
+    """Common protocol implemented by Rule (and future evaluable types)."""
 
     rule_id: str
     priority: int
@@ -149,9 +317,8 @@ class Evaluable(Protocol):
 
 @dataclass(slots=True)
 class EvaluationResult:
-    """Créé à chaque évaluation de règle, potentiellement des milliers de
-    fois par cycle — slots=True ajouté ici (trouvé manquant en revue,
-    c'était le seul objet chaud à y échapper, §9)."""
+    """Result of one rule evaluation: whether it matched, its condition trace,
+    and the effects, derived signals and context delta it produced."""
 
     matched: bool
     effects: tuple[Effect, ...]
@@ -164,7 +331,7 @@ class EvaluationResult:
     # dû contourner ce trou différemment (l'un l'a laissé vide, l'autre a
     # reconstruit une trace plate synthétique côté moteur). condition_trace
     # transporte maintenant le vrai arbre produit par
-    # FieldCondition/CompositeCondition.evaluate() — voir constitution-noyau.md
+    # FieldCondition/CompositeCondition.evaluate() — voir docs/core-spec.md
     # §1 et §5. ConditionTrace est défini dans _trace.py ; référencé ici en
     # lazy (from __future__ import annotations) pour ne pas créer de cycle,
     # même logique que EvaluationContext et DecisionTrace juste au-dessus.

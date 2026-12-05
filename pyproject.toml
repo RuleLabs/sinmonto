@@ -4,21 +4,26 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sinmonto"
-# Verrouillé — constitution-finale.md §6 : du fon *Sɛ́n mɔto* ("moteur de
-# règle"), vérifié sans collision commerciale ou logicielle notable. Ce
-# fichier avait un commentaire contradictoire ("jamais formellement
-# verrouillé") laissé après la décision — corrigé, 2026-08.
+# Locked: from Fon *Sɛ́n mɔto* ("rule engine"); checked, no notable
+# commercial or software collision. This file once had a contradictory
+# comment ("never formally locked") left after the decision; fixed, 2026-08.
 dynamic = ["version"]
 description = "Explainable, deterministic event-driven decision engine, in pure Python — zero dependencies."
 readme = "README.md"
+# Locked from the start. Concrete reason, not a theoretical one:
+# @dataclass(slots=True), used on every hot internal object, exists only from
+# Python 3.10. Meta AI had to patch the code to run it on 3.9 in review; this
+# setting makes `pip install` refuse cleanly on an incompatible Python rather
+# than fail confusingly at the first import.
 requires-python = ">=3.11"
 license = "Apache-2.0"
 authors = [
-    { name = "Clarel Gnimadi", email = "clarel@rulelabs.dev" },
+    { name = "Clarel Gnimadi" },
 ]
 keywords = [
-    "rules-engine", "rule-engine", "decision-engine", "event-driven",
-    "explainable", "fraud-detection", "automation", "fintech",
+    "rules-engine", "rule-engine", "decision-engine", "policy-engine",
+    "business-rules", "event-driven", "explainable", "deterministic",
+    "audit-trail", "ai-agents", "guardrails", "automation",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -28,32 +33,25 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries",
-    "Topic :: Office/Business :: Financial",
     "Typing :: Typed",
 ]
-# Verrouillé dès constitution-finale.md §6. Raison concrète, pas théorique :
-# @dataclass(slots=True) — utilisé sur tous les objets internes chauds —
-# n'existe qu'à partir de Python 3.10. Meta IA a dû patcher le code pour le
-# faire tourner sur 3.9 en revue ; ce fichier existe pour que `pip install`
-# refuse proprement sur un Python incompatible plutôt que d'échouer de façon
-# confuse au premier import.
 dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/RuleLabs/sinmonto"
 Repository = "https://github.com/RuleLabs/sinmonto"
 Issues = "https://github.com/RuleLabs/sinmonto/issues"
-Changelog = "https://github.com/RuleLabs/sinmonto/blob/main/docs/journal-integration.md"
+Changelog = "https://github.com/RuleLabs/sinmonto/blob/main/CHANGELOG.md"
 
 [tool.hatch.build.targets.wheel]
 packages = ["sinmonto"]
 
 [tool.hatch.version]
-# Source unique de vérité déplacée ici plutôt que dupliquée : avant ce
-# correctif, `version` était une chaîne statique ci-dessus qui a dérivé de
-# sinmonto/_version.py dès rc4 (pyproject.toml disait encore rc3 alors que
-# __version__ disait rc4) — trouvé en benchmark croisé multi-IA (2026-09).
-# hatchling lit maintenant __version__ directement dans ce fichier ; il n'y
-# a plus qu'un seul endroit à modifier à chaque bump de version.
+# Single source of truth, read here rather than duplicated: before this fix,
+# `version` was a static string above that drifted from sinmonto/_version.py
+# (pyproject.toml lagged behind __version__), found in a cross-AI benchmark
+# (2026-09). hatchling now reads __version__ directly from that file, so there
+# is only one place to change at each version bump.
 path = "sinmonto/_version.py"

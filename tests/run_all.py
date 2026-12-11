@@ -5,6 +5,13 @@ Usage :
     python3 tests/run_all.py              # tout lancer
     python3 tests/run_all.py test_core     # un seul module (débogage)
 
+Tests de propriétés : les modules test_p*_*.py utilisent Hypothesis
+(dépendance de développement, installée par la CI). Sans Hypothesis, ils
+sont signalés « SKIP » et ne comptent pas comme des échecs, sauf si
+SINMONTO_REQUIRE_HYPOTHESIS=1 (la CI le positionne) : leur absence est
+alors un échec. Une erreur d'import d'un module compte comme un échec et
+n'interrompt plus le reste de la suite.
+
 Remplace le mini-runner sinmonto/_testing.py (supprimé du package installé —
 il n'était pas dans sinmonto.__all__, aucune raison de le livrer aux
 utilisateurs finaux via `pip install sinmonto`). Le mécanisme de sortie
@@ -28,6 +35,9 @@ _REPO_ROOT = _TESTS_DIR.parent
 # Fallback si le package n'est pas installé en mode éditable (pip install -e .)
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+# Les tests de propriétés importent leurs stratégies partagées (strategies.py).
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
 
 
 def _discover_test_modules() -> list[str]:
@@ -40,12 +50,32 @@ def _discover_test_modules() -> list[str]:
 def run(only: str | None = None) -> None:
     total = 0
     failures = 0
+    skipped = 0
 
     for mod_name in _discover_test_modules():
         if only and only not in mod_name:
             continue
 
-        mod = importlib.import_module(mod_name)
+        try:
+            mod = importlib.import_module(mod_name)
+        except ModuleNotFoundError as e:
+            if e.name == "hypothesis" and os.environ.get(
+                "SINMONTO_REQUIRE_HYPOTHESIS"
+            ) != "1":
+                skipped += 1
+                print(f"\n--- {mod_name} ---\n  SKIP (hypothesis is not installed)")
+                continue
+            total += 1
+            failures += 1
+            print(f"\n--- {mod_name} ---\n  ERROR import: {type(e).__name__}: {e}")
+            traceback.print_exc()
+            continue
+        except Exception as e:
+            total += 1
+            failures += 1
+            print(f"\n--- {mod_name} ---\n  ERROR import: {type(e).__name__}: {e}")
+            traceback.print_exc()
+            continue
         test_fns = sorted(
             (name, fn)
             for name in dir(mod)
@@ -68,7 +98,8 @@ def run(only: str | None = None) -> None:
                 print(f"  ERROR {name}: {type(e).__name__}: {e}")
                 traceback.print_exc()
 
-    print(f"\n{total} tests, {failures} failure(s).")
+    note = f", {skipped} module(s) skipped" if skipped else ""
+    print(f"\n{total} tests, {failures} failure(s){note}.")
     if failures:
         sys.stdout.flush()
         sys.stderr.flush()

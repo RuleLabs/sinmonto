@@ -7,6 +7,10 @@ ctx.set()) faisait lever evaluate() avec une ValueError, TypeError ou
 RecursionError brute, quelle que soit la politique d'erreur : effets des
 autres règles et contexte du hop perdus, aucune trace. Maintenant l'état est
 gelé dans le try de la règle : erreur tracée, annulée, politique respectée.
+
+0.2 : une implémentation personnalisée dont la condition n'est pas vraie ne
+garde plus ses mutations de ctx (elles sont annulées), et sa trace doit
+s'accorder avec sa valeur de vérité.
 """
 
 from __future__ import annotations
@@ -18,12 +22,15 @@ from decimal import Decimal
 from sinmonto import (
     DecisionEngine,
     Effect,
+    EngineConfig,
+    EvaluationResult,
     Fact,
     Field,
     InMemoryContextStore,
     Rule,
     RuleEvaluationError,
     Signal,
+    Truth,
 )
 
 TS = Decimal("1")
@@ -34,11 +41,10 @@ def _signal(payload: dict) -> Signal:
 
 
 def _engine(*rules, store=None, policy=None) -> DecisionEngine:
-    engine = DecisionEngine(context_store=store)
+    config = EngineConfig(rule_error_policy=policy) if policy else None
+    engine = DecisionEngine(context_store=store, config=config)
     for r in rules:
         engine.add_rule(r)
-    if policy:
-        engine._config["rule_error_policy"] = policy
     engine.compile()
     return engine
 
@@ -83,8 +89,9 @@ def test_a7_unfreezable_delta_is_a_traced_rule_error_and_other_rules_survive() -
         )
         decision = engine.evaluate(_signal({"a": 1}))
         assert decision.has_errors, label
-        assert [t.condition_tree.kind for t in decision.trace.rule_traces] == [
-            "field", "error", "field"], label
+        assert [t.outcome for t in decision.trace.rule_traces] == [
+            "matched", "error", "matched"], label
+        assert decision.trace.rule_traces[1].condition_tree is None, label
         assert [e.effect_type for e in decision.effects] == ["OK"], label
         # La règle fautive est annulée ; celles d'avant et d'après restent.
         assert dict(store.get_latest("e1").values) == {"kept": 1, "y": 1}, label
@@ -131,16 +138,14 @@ def test_a7_rollback_restores_a_fresh_copy_each_time() -> None:
     assert list(store.get_latest("e1").values["items"]) == [1]
 
 
-def test_a7_unmatched_custom_rule_mutation_survives_later_rollback() -> None:
-    # Comportement d'avant 0.1.0 conservé : une implémentation qui mute ctx
-    # tout en renvoyant matched=False garde sa mutation si une règle suivante
-    # plante.
+def test_a7_unmatched_custom_rule_mutation_is_discarded() -> None:
+    # 0.1 gardait la mutation d'une implémentation qui renvoyait
+    # matched=False. 0.2 : seule une règle dont la condition est vraie
+    # modifie le contexte ; la mutation est annulée.
     class SideRule(Rule):
         def evaluate(self, ctx, fact):
             ctx.set("side", 1)
-            result = super().evaluate(ctx, fact)
-            result.matched = False
-            return result
+            return EvaluationResult(Truth.FALSE, (), (), {}, None)
 
     store = InMemoryContextStore()
     engine = _engine(
@@ -148,5 +153,19 @@ def test_a7_unmatched_custom_rule_mutation_survives_later_rollback() -> None:
         Rule("crash", priority=1, condition=Field("a") == 1, action=lambda c, f: 1 / 0),
         store=store,
     )
-    engine.evaluate(_signal({"a": 1}))
-    assert dict(store.get_latest("e1").values) == {"side": 1}
+    decision = engine.evaluate(_signal({"a": 1}))
+    assert [t.outcome for t in decision.trace.rule_traces] == ["not_matched", "error"]
+    assert dict(store.get_latest("e1").values) == {}
+
+
+def test_a7_custom_rule_trace_must_agree_with_its_truth() -> None:
+    class Liar(Rule):
+        def evaluate(self, ctx, fact):
+            result = super().evaluate(ctx, fact)
+            result.truth = Truth.FALSE  # la trace dit TRUE
+            return result
+
+    engine = _engine(Liar("liar", condition=Field("a") == 1))
+    decision = engine.evaluate(_signal({"a": 1}))
+    (trace,) = decision.trace.rule_traces
+    assert trace.outcome == "error" and "InvalidEffectError" in trace.error, trace

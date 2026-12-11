@@ -15,3 +15,4 @@ venv/
 .vscode/
 .idea/
 benchmark_results.json
+.hypothesis/

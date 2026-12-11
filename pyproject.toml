@@ -33,11 +33,17 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries",
     "Typing :: Typed",
 ]
 dependencies = []
+
+[project.optional-dependencies]
+# Test-only: the property tests (tests/test_p*_*.py) use Hypothesis. The
+# package itself has no dependency.
+test = ["hypothesis>=6.100,<7"]
 
 [project.urls]
 Homepage = "https://github.com/RuleLabs/sinmonto"

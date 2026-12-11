@@ -1,12 +1,12 @@
 """Findings de l'audit A2 (2026-12-05) hors A7 (tests/test_a7_unfreezable_context.py).
 
 A8, A9, C6 et E3 sont corrigés ; ces tests montrent le comportement corrigé.
+Mis à jour pour 0.2 : univers de valeurs fermé (un objet opaque est refusé),
+export par sinmonto.codec, configuration par EngineConfig.
 """
 
 from __future__ import annotations
 
-import dataclasses
-import json
 import uuid
 from decimal import Decimal
 
@@ -15,6 +15,7 @@ from sinmonto import (
     DecisionEngine,
     Effect,
     EngineAlreadyCompiledError,
+    EngineConfig,
     EngineRuntimeError,
     Fact,
     Field,
@@ -22,8 +23,8 @@ from sinmonto import (
     ManualClock,
     Rule,
     Signal,
+    codec,
 )
-from sinmonto._core import _EngineJSONEncoder
 
 TS = Decimal("1")
 
@@ -111,8 +112,8 @@ def test_c6_payload_deeper_than_100_levels_raises_value_error() -> None:
                 stack, lambda: Fact(uuid.uuid4(), "e1", "t", _levels(n), TS)))
             _raises_too_deep(lambda: _at_stack_depth(
                 stack, lambda: Effect("e", _levels(n), "r")))
-    # Une valeur acceptée relit et s'exporte sans erreur.
-    assert json.dumps(dataclasses.asdict(fact), cls=_EngineJSONEncoder)
+    # Une valeur acceptée s'encode et se relit sans erreur.
+    assert codec.decode(codec.encode(fact.payload)) == _levels(100)
 
 
 def test_c6_depth_counts_already_frozen_values() -> None:
@@ -139,13 +140,16 @@ def test_c6_too_deep_context_is_a_traced_rule_error() -> None:
         Signal(uuid.uuid4(), Fact(uuid.uuid4(), "e1", "t", {}, TS), "t", TS)
     )
     errors = [t.rule_id for t in decision.trace.rule_traces
-              if t.condition_tree.kind == "error"]
+              if t.outcome == "error"]
     assert errors == ["too_deep"], errors
     values = store.get_latest("e1").values
     assert "deep" in values and "x" not in values
 
 
-def test_c6_opaque_leaf_too_deep_to_copy_raises_value_error() -> None:
+def test_c6_opaque_leaf_is_refused_whatever_its_depth() -> None:
+    # 0.1 copiait les objets opaques (et levait ValueError s'ils étaient trop
+    # profonds pour être copiés). 0.2 : univers fermé, refus immédiat, sans
+    # parcourir l'objet.
     class Node:
         def __init__(self, child=None):
             self.child = child
@@ -153,12 +157,14 @@ def test_c6_opaque_leaf_too_deep_to_copy_raises_value_error() -> None:
     chain = None
     for _ in range(5000):
         chain = Node(chain)
-    try:
-        Fact(uuid.uuid4(), "e1", "t", {"chain": chain}, TS)
-    except ValueError as exc:
-        assert "opaque" in str(exc), exc
-    else:
-        raise AssertionError("ValueError attendue pour une feuille opaque trop profonde")
+    for leaf in (Node(), chain):
+        try:
+            Fact(uuid.uuid4(), "e1", "t", {"chain": leaf}, TS)
+        except TypeError as exc:
+            assert "is not supported" in str(exc), exc
+            assert "Fact.payload['chain']" in str(exc), exc
+        else:
+            raise AssertionError("TypeError attendue pour une feuille opaque")
 
 
 class _FixedClock:
@@ -170,8 +176,8 @@ class _FixedClock:
 
 
 def _engine(clock, store, policy="continue"):
-    engine = DecisionEngine(clock=clock, context_store=store)
-    engine._config["rule_error_policy"] = policy
+    engine = DecisionEngine(clock=clock, context_store=store,
+                            config=EngineConfig(rule_error_policy=policy))
     engine.add_rule(Rule("r", condition=Field("a") == 1, action=lambda c, f: {"x": 1}))
     engine.compile()
     return engine

@@ -3,6 +3,10 @@
 Trois niveaux : le store (comparaison atomique), le moteur (verrou
 d'instance), deux moteurs sur un même store ; plus le réessai après une
 erreur au hop 1. Voir release-gates/0.1.0.md (C1, DEC-5).
+
+0.2 : la cascade est enregistrée en un seul save_all() atomique ; le réessai
+après une erreur au hop 1 ne rejoue plus le hop 0 par-dessus un état
+partiellement enregistré (rien n'a été enregistré).
 """
 
 from __future__ import annotations
@@ -13,10 +17,10 @@ import uuid
 from decimal import Decimal
 
 from sinmonto import (
-    DecisionEngine, EngineRuntimeError, Fact, Field, InMemoryContextStore,
-    ManualClock, Rule, RuleEvaluationError, Signal, StaleContextError,
+    DecisionEngine, EngineConfig, EngineRuntimeError, Fact, Field, FrozenContext,
+    InMemoryContextStore, ManualClock, Rule, RuleEvaluationError, Signal,
+    StaleContextError,
 )
-from sinmonto._context import EvaluationContext
 
 TS = Decimal("1")
 _n = [1000]
@@ -32,15 +36,8 @@ def _signal(payload: dict, entity: str = "e1", fact_type: str = "t") -> Signal:
     return Signal(_nid(), fact, fact_type, TS)
 
 
-class _Clock:
-    def now(self) -> Decimal:
-        return TS
-
-
-def _commit(entity: str, base: int, key: str):
-    ctx = EvaluationContext(entity_id=entity, base_version=base)
-    ctx.set(key, True)
-    return ctx.commit(causality=(_nid(),), clock=_Clock())
+def _commit(entity: str, base: int, key: str) -> FrozenContext:
+    return FrozenContext(entity, base + 1, {key: True}, (_nid(),), TS)
 
 
 # --- niveau store --------------------------------------------------------
@@ -145,9 +142,10 @@ def test_c1_two_engines_shared_store_stale_error() -> None:
 
 # --- réessai après une erreur au hop 1 ------------------------------------
 
-def test_c1_retry_after_hop_error_replays_hop_zero() -> None:
-    # Comportement documenté (G4), pas un défaut corrigé : evaluate() n'est
-    # pas transactionnel entre hops, un réessai rejoue le hop 0 par-dessus.
+def test_c1_retry_after_hop_error_is_idempotent() -> None:
+    # 0.1 (G4) : evaluate() n'était pas transactionnel entre hops, un réessai
+    # rejouait le hop 0 par-dessus. 0.2 : rien n'est enregistré quand une
+    # erreur remonte, le réessai repart du même état.
     def act0(ctx, fact):
         return [{"n": ctx.get("n", 0) + 1},
                 Signal(_nid(), Fact(_nid(), "e1", "derived", {"boom": 1}, TS), "derived", TS)]
@@ -155,17 +153,16 @@ def test_c1_retry_after_hop_error_replays_hop_zero() -> None:
     def act1(ctx, fact):
         raise RuntimeError("boom")
 
-    engine = DecisionEngine(clock=ManualClock(TS))
-    engine._config["rule_error_policy"] = "fail_loud"
+    engine = DecisionEngine(clock=ManualClock(TS),
+                            config=EngineConfig(rule_error_policy="fail_loud"))
     engine.add_rule(Rule("r0", priority=10, condition=Field("go") == True, action=act0))  # noqa: E712
     engine.add_rule(Rule("r1", priority=5, condition=Field("boom") == 1, action=act1))
     engine.compile()
-    seen = []
     for _ in (1, 2):
         try:
             engine.evaluate(_signal({"go": True}))
         except RuleEvaluationError:
             pass
-        latest = engine._context_store.get_latest("e1")
-        seen.append((latest.version, latest.values.get("n")))
-    assert seen == [(1, 1), (2, 2)]
+        else:
+            raise AssertionError("RuleEvaluationError attendue")
+        assert engine._context_store.get_latest("e1") is None

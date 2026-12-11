@@ -1,14 +1,17 @@
-"""Limites connues de 0.1.0 (G5) : chaque limite qui touche au contrat est
-montrée par un test. B1 (DEC-2 c), B3 (DEC-4 b), C5, E1 (DEC-7 a), exclusion
-de InMemoryFactStore de la garantie C1, normalisation A6 d'un __repr__
-utilisateur. Ces tests figent le comportement documenté dans
-docs/core-spec.md (section 8) et docs/production.md ; ils ne corrigent rien.
+"""Limites connues de 0.1.0 (G5) et leur résolution en 0.2.
+
+En 0.1.0, chaque limite qui touchait au contrat était montrée par un test :
+B1 (DEC-2 c), B3 (DEC-4 b), C5, E1 (DEC-7 a), exclusion de InMemoryFactStore
+de la garantie C1, normalisation A6 d'un __repr__ utilisateur. En 0.2, aucune
+limite n'est laissée documentée : chacune est résolue, et ces tests montrent
+la résolution. Les deux comportements de E1 (rétention) ne sont pas des
+limites mais des définitions, et restent figés ici.
 """
 
 from __future__ import annotations
 
 import dataclasses
-import json
+import threading
 import uuid
 from decimal import Decimal
 
@@ -20,11 +23,12 @@ from sinmonto import (
     FrozenContext,
     InMemoryContextStore,
     InMemoryFactStore,
+    InvalidConditionError,
     Rule,
     RuleTrace,
     Signal,
+    codec,
 )
-from sinmonto._core import _EngineJSONEncoder
 
 TS = Decimal("1")
 
@@ -43,66 +47,43 @@ def _derived(payload: dict, entity: str):
     return action
 
 
-def _recipe(decision) -> bool:
-    return any(t.hop > 0 for t in decision.trace.rule_traces)
+def test_b1_rule_trace_has_no_duration_field() -> None:
+    # 0.1 : duration_ms valait toujours 0. 0.2 : le champ est retiré (une
+    # durée mesurée casserait le déterminisme des traces).
+    assert "duration_ms" not in {f.name for f in dataclasses.fields(RuleTrace)}
 
 
-def test_b1_engine_duration_ms_is_always_zero() -> None:
-    engine = DecisionEngine()
-    engine.add_rule(Rule("hit", condition=Field("k") == 1, action=_derived({"k": 2}, "e1")))
-    engine.add_rule(Rule("crash", condition=Field("k") == 2,
-                         action=lambda ctx, f: 1 / 0))
-    engine.compile()
-    decision = engine.evaluate(_signal({"k": 1}))
-    assert {t.hop for t in decision.trace.rule_traces} == {0, 1}
-    assert decision.has_errors  # trace d'erreur comprise
-    assert all(t.duration_ms == Decimal("0") for t in decision.trace.rule_traces)
-
-
-def test_b3_cascade_recipe_with_and_without_cascade() -> None:
+def test_b3_every_signal_of_the_cascade_is_in_the_hops() -> None:
     store = InMemoryContextStore()
     engine = DecisionEngine(context_store=store)
-    engine.add_rule(Rule("to_rule", condition=Field("go") == "rule",
-                         action=_derived({"step": 1}, "e2")))
     engine.add_rule(Rule("to_nothing", condition=Field("go") == "nothing",
                          action=_derived({"unmatched": 1}, "e3")))
-    engine.add_rule(Rule("step", condition=Field("step") == 1))
     engine.compile()
-
-    # Cascade qui déclenche une règle à un hop > 0 : la recette la voit.
-    assert _recipe(engine.evaluate(_signal({"go": "rule"}))) is True
-    # Pas de cascade : la recette est fausse.
-    assert _recipe(engine.evaluate(_signal({"go": "none"}))) is False
-    # Signal dérivé qui ne déclenche aucune règle : la cascade a bien eu lieu
-    # (contexte de e3 committé), mais la recette ne la voit pas.
     decision = engine.evaluate(_signal({"go": "nothing"}))
-    assert _recipe(decision) is False
-    assert store.get_latest("e3") is not None and store.get_latest("e3").version == 1
-    # RuleTrace ne porte pas d'entity_id par hop.
-    assert "entity_id" not in {f.name for f in dataclasses.fields(RuleTrace)}
+    # Le signal dérivé ne déclenche aucune règle, mais il figure dans hops.
+    assert [(h.entity_id, h.depth, h.status) for h in decision.trace.hops] == [
+        ("e1", 0, "evaluated"), ("e3", 1, "evaluated")]
+    assert store.get_latest("e3").version == 1
+    assert decision.trace.hops[1].context_version == 1
+    assert "entity_id" in {f.name for f in dataclasses.fields(RuleTrace)}
 
 
-def test_b3_context_version_is_final_root_version_after_cascade() -> None:
+def test_b3_one_new_version_per_entity_per_evaluation() -> None:
     engine = DecisionEngine()
     engine.add_rule(Rule("back", condition=Field("go") == 1, action=_derived({"go": 2}, "e1")))
     engine.compile()
     decision = engine.evaluate(_signal({"go": 1}))
-    # Hop 0 puis hop 1 sur la même entité racine : deux commits.
-    assert decision.context_version == 2
-    assert decision.trace.context_version == 2
+    # Hop 0 puis hop 1 sur la même entité racine : une seule nouvelle version.
+    assert decision.context_version == 1
+    assert decision.trace.context_version == 1
+    assert [h.context_version for h in decision.trace.hops] == [1, 1]
 
 
-def test_c5_sets_are_not_json_serializable_and_tuples_become_lists() -> None:
-    effect = Effect("x", {"t": (1, 2)}, "r")
-    data = json.loads(json.dumps(dataclasses.asdict(effect), cls=_EngineJSONEncoder))
-    assert data["payload"]["t"] == [1, 2]
-    for value in ({1, 2}, frozenset({1})):
-        try:
-            json.dumps(dataclasses.asdict(Effect("x", {"s": value}, "r")),
-                       cls=_EngineJSONEncoder)
-        except TypeError:
-            continue
-        raise AssertionError(f"{type(value).__name__} ne devrait pas être sérialisé")
+def test_c5_sets_and_tuples_survive_encoding() -> None:
+    effect = Effect("x", {"t": (1, 2), "s": {1, 2}, "f": frozenset({1}), "l": [1]}, "r")
+    back = codec.decode(codec.encode(effect.payload))
+    assert back == {"t": (1, 2), "s": {1, 2}, "f": frozenset({1}), "l": [1]}
+    assert [type(back[k]).__name__ for k in "tsfl"] == ["tuple", "set", "frozenset", "list"]
 
 
 def test_e1_context_store_keeps_every_entity_without_eviction() -> None:
@@ -122,31 +103,57 @@ def test_e1_fact_store_evicts_oldest_at_max_facts() -> None:
     assert InMemoryFactStore()._order.maxlen == 100_000
 
 
-def test_c1_fact_store_query_is_not_isolated_from_append() -> None:
-    # Exclusion documentée de InMemoryFactStore de la garantie C1 : query()
-    # ne prend aucun verrou partagé avec append(). Rendu déterministe ici par
-    # un append() déclenché pendant l'itération de query().
-    store = InMemoryFactStore()
-    for _ in range(3):
-        store.append(Fact(_nid(), "e1", "t", {}, TS))
+def test_c1_fact_store_query_is_isolated_from_append() -> None:
+    # 0.1 : query() ne prenait aucun verrou ; un append() pendant l'itération
+    # faisait échouer query(). 0.2 : toutes les opérations prennent le verrou
+    # du store, et les bornes sont des nombres exacts (plus d'objet arbitraire
+    # appelé pendant l'itération).
+    store = InMemoryFactStore(max_facts=500)
+    errors: list = []
+    stop = threading.Event()
 
-    class AppendDuringQuery:
-        def __gt__(self, other):  # appelé par `fact.timestamp < since`
+    def writer() -> None:
+        while not stop.is_set():
             store.append(Fact(_nid(), "e1", "t", {}, TS))
-            return False
+
+    def reader() -> None:
+        try:
+            for _ in range(300):
+                facts = store.query("e1", since=0)
+                assert all(f.entity_id == "e1" for f in facts)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer), threading.Thread(target=reader)]
+    for t in threads:
+        t.start()
+    threads[1].join(timeout=30)
+    stop.set()
+    threads[0].join(timeout=30)
+    assert errors == []
+
+    class NotANumber:
+        def __gt__(self, other):
+            raise AssertionError("jamais appelé")
 
     try:
-        store.query("e1", since=AppendDuringQuery())
-    except RuntimeError as exc:
-        assert "mutated during iteration" in str(exc)
+        store.query("e1", since=NotANumber())
+    except TypeError:
+        pass
     else:
-        raise AssertionError("query() devrait échouer si append() survient pendant l'itération")
+        raise AssertionError("une borne non numérique doit être refusée")
 
 
-def test_a6_custom_repr_address_pattern_is_normalized() -> None:
+def test_a6_custom_object_reference_is_refused() -> None:
+    # 0.1 normalisait l'adresse d'un __repr__ utilisateur. 0.2 : un objet hors
+    # de l'univers des valeurs est refusé, sa description n'existe pas.
     class Custom:
         def __repr__(self) -> str:
             return f"<Custom object at {hex(id(self))}>"
 
-    description = (Field("x") == Custom()).evaluate(None).description
-    assert description == "x eq <Custom object at <adresse>>"
+    try:
+        Field("x") == Custom()
+    except InvalidConditionError:
+        pass
+    else:
+        raise AssertionError("une référence hors univers doit être refusée")

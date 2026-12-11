@@ -4,20 +4,21 @@ Un test par chemin de mutation (gate v4, C2 à C4) : toute mutation à travers
 `FrozenContext.values`, `Fact.payload`, `Effect.payload` ou
 `ConditionTrace.actual_value` lève TypeError, et la valeur stockée reste
 intacte. Voir release-gates/0.1.0.md (C2, C3, C4, C5).
+
+0.2 : univers de valeurs fermé (un objet opaque est refusé au lieu d'être
+copié) ; l'export passe par sinmonto.codec, format canonique et fidèle.
 """
 
 from __future__ import annotations
 
 import copy
 import dataclasses
-import json
 import pickle
 import uuid
 from decimal import Decimal
 
-from sinmonto import DecisionEngine, Effect, Fact, Field, ManualClock, Rule, Signal
+from sinmonto import DecisionEngine, Effect, Fact, Field, ManualClock, Rule, Signal, codec
 from sinmonto._context import FrozenContext
-from sinmonto._core import _EngineJSONEncoder
 
 TS = Decimal("1")
 _n = [0]
@@ -145,15 +146,17 @@ def test_c3_input_payload_stays_a_free_dict() -> None:
     assert source["k"] == [1, 2, 3]
 
 
-def test_c2_opaque_leaf_is_copied() -> None:
+def test_c2_opaque_leaf_is_refused() -> None:
     class Opaque:
         def __init__(self) -> None:
             self.v = [1]
 
-    obj = Opaque()
-    fact = Fact(_nid(), "e", "t", {"o": obj}, TS)
-    obj.v.append(2)
-    assert fact.payload["o"].v == [1]
+    try:
+        Fact(_nid(), "e", "t", {"o": Opaque()}, TS)
+    except TypeError as exc:
+        assert "is not supported" in str(exc)
+    else:
+        raise AssertionError("un objet opaque doit être refusé (univers fermé)")
 
 
 def test_c2_cyclic_structure_error() -> None:
@@ -187,18 +190,18 @@ def test_c2_pickle_roundtrip() -> None:
     assert pickle.loads(pickle.dumps(fact)).payload == fact.payload
 
 
-def test_c5_asdict_json_roundtrip() -> None:
+def test_c5_codec_roundtrip_of_payloads_and_contexts() -> None:
     payload = {"a": [1, {"b": [2, Decimal("1.5")]}], "u": uuid.UUID(int=7)}
     engine = _engine_with(lambda ctx, f: [Effect("hit", payload, "r"), {"n": [1, 2]}])
     decision = engine.evaluate(_signal({"k": 1}))
     context = engine._context_store.get_latest("e1")
     effect = decision.effects[0]
-    for obj in (effect, context, decision):
-        data = dataclasses.asdict(obj)
-        text = json.dumps(data, cls=_EngineJSONEncoder)
-        assert isinstance(json.loads(text), dict)
-    back = json.loads(json.dumps(dataclasses.asdict(effect), cls=_EngineJSONEncoder))
-    assert back["payload"]["a"][1]["b"][1] == {"__type": "Decimal", "value": "1.5"}
-    assert back["payload"]["u"] == {"__type": "UUID", "value": str(uuid.UUID(int=7))}
-    fact = Fact(_nid(), "e", "t", payload, TS)
-    assert json.dumps(dataclasses.asdict(fact), cls=_EngineJSONEncoder)
+    for value in (effect.payload, context.values, context.causality, payload):
+        text = codec.encode(value)
+        assert codec.encode(codec.decode(text)) == text
+        assert codec.decode(text) == value
+    text = codec.encode(effect.payload)
+    assert '{"t":"decimal","v":"1.5"}' in text
+    assert '{"t":"uuid","v":"00000000-0000-0000-0000-000000000007"}' in text
+    # asdict reste utilisable : les conteneurs gelés se reconstruisent.
+    assert dataclasses.asdict(effect)["payload"] == payload

@@ -55,10 +55,11 @@ def test_g9_runtime_strings_have_no_french() -> None:
 
 
 def test_g9_public_docstrings_have_no_french() -> None:
-    from sinmonto import _core
+    from sinmonto import _values, codec
 
     objects = [sinmonto] + [getattr(sinmonto, name) for name in sinmonto.__all__]
-    objects += [_core._FrozenMap, _core._FrozenList, _core._FrozenSet]
+    objects += [_values._FrozenMap, _values._FrozenList, _values._FrozenSet]
+    objects += [getattr(codec, name) for name in codec.__all__]
     problems: list[str] = []
     for obj in objects:
         if not (inspect.ismodule(obj) or inspect.isclass(obj) or inspect.isfunction(obj)):

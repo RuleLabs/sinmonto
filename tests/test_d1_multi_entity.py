@@ -1,4 +1,9 @@
-"""Tests D1 : cascades multi-entité, isolation des contextes et bornage."""
+"""Tests D1 : cascades multi-entité, isolation des contextes et bornage.
+
+0.2 : un signal abandonné au-delà de max_derived_depth apparaît dans
+DecisionTrace.hops (statut "dropped") au lieu d'une pseudo-règle
+"__max_derived_depth__" ; une entité reçoit une seule nouvelle version par
+évaluation, quel que soit le nombre de hops qui la visitent."""
 
 from __future__ import annotations
 
@@ -7,7 +12,7 @@ from decimal import Decimal
 
 from sinmonto._core import Effect, Fact, Signal
 from sinmonto._dsl import Field, Rule
-from sinmonto._engine import DecisionEngine
+from sinmonto._engine import DecisionEngine, EngineConfig
 
 
 def _fact(entity_id: str, fact_type: str, payload: dict | None = None) -> Fact:
@@ -60,8 +65,12 @@ def test_d1_chain_crosses_three_entities_in_three_hops() -> None:
 
     assert decision.has_errors is False
     hops = [t.hop for t in decision.trace.rule_traces
-            if t.rule_id == "entity_chain" and t.matched]
+            if t.rule_id == "entity_chain" and t.outcome == "matched"]
     assert hops == [0, 1, 2], hops
+    assert [(h.entity_id, h.depth, h.status) for h in decision.trace.hops] == [
+        ("A", 0, "evaluated"), ("B", 1, "evaluated"), ("C", 2, "evaluated")]
+    assert dict(decision.context_versions) == {"A": 1, "B": 1, "C": 1}
+    assert [t.entity_id for t in decision.trace.rule_traces] == ["A", "B", "C"]
 
     frozen_a = engine._context_store.get_latest("A")
     frozen_b = engine._context_store.get_latest("B")
@@ -116,8 +125,7 @@ def test_d1_cross_entity_cycle_stops_at_max_depth_with_trace() -> None:
         )
         return [Effect("visited", {"entity": fact.entity_id}, "cycle"), derived]
 
-    engine = DecisionEngine()
-    engine._config["max_derived_depth"] = 2
+    engine = DecisionEngine(config=EngineConfig(max_derived_depth=2))
     engine.add_rule(Rule("cycle", condition=Field("cycle") == True, action=cycle))
     engine.compile()
 
@@ -127,9 +135,11 @@ def test_d1_cross_entity_cycle_stops_at_max_depth_with_trace() -> None:
     assert len(decision.effects) == 3
     cycle_hops = [t.hop for t in decision.trace.rule_traces if t.rule_id == "cycle"]
     assert cycle_hops == [0, 1, 2], cycle_hops
-    limit_traces = [t for t in decision.trace.rule_traces
-                    if t.rule_id == "__max_derived_depth__"]
-    assert len(limit_traces) == 1
-    assert limit_traces[0].hop == 2
-    assert limit_traces[0].matched is False
-    assert "max_derived_depth (2)" in limit_traces[0].condition_tree.description
+    statuses = [(h.entity_id, h.depth, h.status, h.context_version)
+                for h in decision.trace.hops]
+    assert statuses == [("A", 0, "evaluated", 1), ("B", 1, "evaluated", 1),
+                        ("A", 2, "evaluated", 1), ("B", 3, "dropped", None)], statuses
+    dropped = decision.trace.hops[3]
+    assert dropped.parent_signal_id == decision.trace.hops[2].signal_id
+    # A est visitée deux fois : une seule nouvelle version.
+    assert dict(decision.context_versions) == {"A": 1, "B": 1}

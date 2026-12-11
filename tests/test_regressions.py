@@ -8,13 +8,12 @@ contributeur peut le lire sans passer par 500 lignes de journal.
 
 from __future__ import annotations
 
-import base64
-import json
 import uuid
 from decimal import Decimal
 
-from sinmonto._core import Effect, EvaluationResult, Fact, Signal, _EngineJSONEncoder
-from sinmonto._context import EvaluationContext, InMemoryContextStore, InMemoryFactStore
+from sinmonto import Truth, codec
+from sinmonto._core import Effect, EvaluationResult, Fact, Signal
+from sinmonto._context import FrozenContext, InMemoryContextStore, InMemoryFactStore
 from sinmonto._dsl import CompositeCondition, Field, FieldCondition, Rule
 from sinmonto._engine import DecisionEngine
 from sinmonto._exceptions import InvalidConditionError, InvalidEffectError
@@ -26,14 +25,6 @@ def make_signal(payload: dict, entity_id: str = "e1") -> Signal:
         _payload=payload, timestamp=Decimal("0"),
     )
     return Signal(signal_id=uuid.uuid4(), fact=fact, signal_type="transaction", timestamp=Decimal("0"))
-
-
-class _TestClock:
-    def __init__(self, value: Decimal) -> None:
-        self._value = value
-
-    def now(self) -> Decimal:
-        return self._value
 
 
 # --------------------------------------------------------------------------- #
@@ -105,14 +96,13 @@ def test_signal_entity_id_must_match_fact() -> None:
 # _context.py
 # --------------------------------------------------------------------------- #
 
-def test_commit_protects_nested_values_via_deep_copy() -> None:
+def test_frozen_context_protects_nested_values_via_deep_copy() -> None:
     """commit() faisait .copy() (superficiel) — une valeur imbriquée mutée
     après coup corrompait un FrozenContext déjà figé. Trouvé en revue
-    croisée (Kimi le plus en détail, confirmé par ChatGPT/Qwen/Grok)."""
-    ctx = EvaluationContext(entity_id="user_nested", base_version=0)
+    croisée (Kimi le plus en détail, confirmé par ChatGPT/Qwen/Grok).
+    0.2 : commit() n'existe plus ; FrozenContext gèle lui-même ses valeurs."""
     nested_list = [1, 2, 3]
-    ctx.set("items", nested_list)
-    frozen = ctx.commit(causality=(), clock=_TestClock(Decimal("0")))
+    frozen = FrozenContext("user_nested", 1, {"items": nested_list}, (), Decimal("0"))
     nested_list.append(999)
     assert frozen.values["items"] == [1, 2, 3]
 
@@ -187,7 +177,7 @@ def test_rule_action_rejects_evaluation_result_direct_return() -> None:
     r = Rule(
         "bad_shortcut", condition=None,
         action=lambda ctx, fact: EvaluationResult(
-            matched=True, effects=(), derived_signals=(),
+            truth=Truth.TRUE, effects=(), derived_signals=(),
             context_delta={}, condition_trace=None,
         ),
     )
@@ -308,25 +298,32 @@ def test_reload_of_previous_context_is_deep_copied() -> None:
 # --------------------------------------------------------------------------- #
 
 def test_alpha_index_not_condition_matches_on_absent_field() -> None:
-    """~(Field("vip") == True) doit matcher quand "vip" est absent du fait
-    (la condition elle-même vaut True dans ce cas) — mais AlphaIndex
-    indexait ce NOT comme n'importe quel champ positif : la règle ne
-    devenait candidate QUE si "vip" est présent, donc n'était jamais
-    évaluée dans exactement le cas où elle doit matcher. Silencieux :
-    evaluation_order restait vide, aucune erreur. Violation du contrat
-    d'AlphaIndex (docs/core-spec.md : "un sur-ensemble de
-    candidates, jamais un sous-ensemble"). Trouvé par Grok (test
-    adversarial, benchmark croisé, 2026-09)."""
+    """~(Field("vip") == True) devait matcher quand "vip" est absent du fait
+    — mais AlphaIndex indexait ce NOT comme n'importe quel champ positif :
+    la règle ne devenait candidate QUE si "vip" est présent, donc n'était
+    jamais évaluée dans exactement le cas où elle doit matcher. Silencieux :
+    evaluation_order restait vide, aucune erreur. Trouvé par Grok (test
+    adversarial, benchmark croisé, 2026-09).
+
+    0.2 : la condition vaut I sur un champ absent (Kleene) ; l'index exact
+    la propose (elle n'est pas F sur le fait vide), la trace la montre
+    inconnue. La forme qui matche quand "vip" manque s'écrit avec exists()."""
     engine = DecisionEngine()
     engine.add_rule(Rule(
-        "not_vip", priority=1, condition=~(Field("vip") == True),
+        "not_vip", priority=1, condition=~(Field("vip") == True),  # noqa: E712
         action=lambda ctx, fact: Effect("FLAGGED", {}, "not_vip"),
+    ))
+    engine.add_rule(Rule(
+        "not_vip_explicit", priority=0,
+        condition=~Field("vip").exists() | (Field("vip") != True),  # noqa: E712
+        action=lambda ctx, fact: Effect("FLAGGED", {}, "not_vip_explicit"),
     ))
     engine.compile()
 
     decision = engine.evaluate(make_signal({"amount": 10}))  # pas de "vip"
-    assert "not_vip" in decision.trace.evaluation_order
-    assert decision.effects and decision.effects[0].effect_type == "FLAGGED"
+    assert decision.trace.evaluation_order == ("not_vip", "not_vip_explicit")
+    assert [t.rule_id for t in decision.unknown_rules] == ["not_vip"]
+    assert [e.rule_id for e in decision.effects] == ["not_vip_explicit"]
 
 
 def test_fact_store_duplicate_fact_id_does_not_corrupt_eviction() -> None:
@@ -348,14 +345,13 @@ def test_fact_store_duplicate_fact_id_does_not_corrupt_eviction() -> None:
     store.query("e1")  # ne doit pas lever KeyError
 
 
-def test_json_encoder_handles_non_utf8_bytes() -> None:
-    """_EngineJSONEncoder décodait bytes en UTF-8 directement — levait
+def test_codec_handles_non_utf8_bytes() -> None:
+    """_EngineJSONEncoder (0.1) décodait bytes en UTF-8 directement — levait
     UnicodeDecodeError sur des octets qui ne sont pas du texte UTF-8 valide
     (données binaires arbitraires, ex. un blob chiffré). base64 encode
     n'importe quelle séquence d'octets sans jamais lever. Trouvé par Grok
-    (test adversarial, benchmark croisé, 2026-09)."""
+    (test adversarial, benchmark croisé, 2026-09). 0.2 : sinmonto.codec."""
     non_utf8 = b"\xff\xfe\x00\x01"
-    encoded = json.dumps({"blob": non_utf8}, cls=_EngineJSONEncoder)
-    parsed = json.loads(encoded)
-    assert parsed["blob"]["__type"] == "bytes"
-    assert base64.b64decode(parsed["blob"]["value"]) == non_utf8
+    text = codec.encode({"blob": non_utf8})
+    assert text == '{"t":"dict","v":[["blob",{"t":"bytes","v":"//4AAQ=="}]]}'
+    assert codec.decode(text) == {"blob": non_utf8}

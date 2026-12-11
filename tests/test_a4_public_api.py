@@ -1,4 +1,6 @@
-"""A4 : instantané public comparé à rc6 + StaleContextError (C1)."""
+"""A4 : instantané public. 0.1 : rc6 + StaleContextError (C1), 39 noms.
+0.2 : 45 noms (Truth, FactSchema, FactSchemaError, EngineConfig, HopTrace et
+le module public codec)."""
 
 import ast
 import re
@@ -7,9 +9,10 @@ from pathlib import Path
 import sinmonto
 
 
-# Instantané trié de all-rc6.txt (38 noms), augmenté uniquement du nouvel
-# export StaleContextError introduit par C1. Toute autre variation demande
-# une décision et une mise à jour explicite du changelog.
+# Instantané trié de all-rc6.txt (38 noms), augmenté du nouvel export
+# StaleContextError introduit par C1 (0.1.0), puis des six noms de 0.2
+# (CHANGELOG.md, section 0.2.0). Toute autre variation demande une décision
+# et une mise à jour explicite du changelog.
 _EXPECTED_EXPORTS = (
     "AlphaIndex",
     "BackendError",
@@ -25,6 +28,7 @@ _EXPECTED_EXPORTS = (
     "DuplicateRuleError",
     "Effect",
     "EngineAlreadyCompiledError",
+    "EngineConfig",
     "EngineConfigurationError",
     "EngineError",
     "EngineNotCompiledError",
@@ -33,10 +37,13 @@ _EXPECTED_EXPORTS = (
     "EvaluationContext",
     "EvaluationResult",
     "Fact",
+    "FactSchema",
+    "FactSchemaError",
     "FactStore",
     "Field",
     "FieldCondition",
     "FrozenContext",
+    "HopTrace",
     "InMemoryContextStore",
     "InMemoryFactStore",
     "InvalidConditionError",
@@ -48,9 +55,14 @@ _EXPECTED_EXPORTS = (
     "RuleTrace",
     "Signal",
     "StaleContextError",
+    "Truth",
     "__version__",
+    "codec",
     "rule",
 )
+
+# Modules publics : importables par leur chemin (import sinmonto.codec).
+_PUBLIC_MODULES = frozenset({"sinmonto.codec"})
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DOCS = (Path("README.md"), Path("docs/fr/README.md"), Path("docs/usage.md"))
@@ -71,9 +83,9 @@ def _python_fenced_blocks(path):
         index += 1
 
 
-def test_a4_all_matches_the_versioned_39_name_reference():
+def test_a4_all_matches_the_versioned_45_name_reference():
     exports = list(sinmonto.__all__)
-    assert len(exports) == 39, f"nombre d'exports inattendu : {len(exports)}"
+    assert len(exports) == 45, f"nombre d'exports inattendu : {len(exports)}"
     assert len(exports) == len(set(exports)), "__all__ contient des doublons"
     assert tuple(sorted(exports)) == _EXPECTED_EXPORTS, (
         "__all__ a changé ; comparer le diff à l'instantané rc6 et au changelog"
@@ -114,14 +126,16 @@ def test_a4_readme_and_usage_import_only_public_names():
                                     f"{relative_path}:{start_line + node.lineno - 1} "
                                     f"importe un nom hors __all__ : {alias.name}"
                                 )
-                    elif node.module and node.module.startswith("sinmonto."):
+                    elif (node.module and node.module.startswith("sinmonto.")
+                          and node.module not in _PUBLIC_MODULES):
                         raise AssertionError(
                             f"{relative_path}:{start_line + node.lineno - 1} "
                             f"importe un sous-module interne : {node.module}"
                         )
                 elif isinstance(node, ast.Import):
                     for alias in node.names:
-                        if alias.name.startswith("sinmonto."):
+                        if (alias.name.startswith("sinmonto.")
+                                and alias.name not in _PUBLIC_MODULES):
                             raise AssertionError(
                                 f"{relative_path}:{start_line + node.lineno - 1} "
                                 f"importe un sous-module interne : {alias.name}"

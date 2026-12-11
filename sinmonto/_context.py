@@ -1,59 +1,103 @@
+"""FrozenContext, ContextStore (save_all atomique), EvaluationContext,
+FactStore et leurs implémentations mémoire."""
+
 from __future__ import annotations
 
-import copy
-from abc import ABC, abstractmethod
 import threading
+from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal
-from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 from uuid import UUID
 
-from ._core import Fact, _freeze
+from ._core import (
+    Fact,
+    check_causality,
+    check_name,
+    check_timestamp,
+    require_mapping,
+)
 from ._exceptions import StaleContextError
+from ._values import freeze
 
 
 @dataclass(frozen=True, slots=True)
 class FrozenContext:
-    """Context snapshot after an evaluation. Immutable and serializable.
+    """Context snapshot of an entity after an evaluation. Immutable.
 
-    Deliberately not hashable: `values` holds arbitrary application data
-    (lists, nested dicts...) that cannot be guaranteed hashable.
-    `__hash__ = None` makes the failure explicit and immediate.
+    version is an int >= 1, strictly increasing for an entity; timestamp is a
+    finite Decimal; causality a tuple of UUIDs; values a mapping of values of
+    the universe, deeply frozen.
+
+    Deliberately not hashable: ``__hash__ = None`` makes the failure explicit.
     """
+
     entity_id: str
     version: int
-    values: Mapping[str, Any]
+    values: Mapping[Any, Any]
     causality: tuple[UUID, ...]
     timestamp: Decimal
 
-    __hash__ = None  # explicite — voir docstring
+    __hash__ = None  # explicite : voir la docstring
 
     def __post_init__(self) -> None:
-        # Gel profond, y compris pour les objets créés à la main ou par
-        # désérialisation (pas seulement via commit()).
-        object.__setattr__(self, "values", _freeze(self.values))
+        check_name(self.entity_id, "FrozenContext.entity_id")
+        if type(self.version) is not int or self.version < 1:
+            raise ValueError(
+                f"FrozenContext.version must be an int >= 1; got {self.version!r}"
+            )
+        check_timestamp(self.timestamp, "FrozenContext.timestamp")
+        object.__setattr__(self, "causality",
+                           check_causality(self.causality, "FrozenContext.causality"))
+        require_mapping(self.values, "FrozenContext.values")
+        object.__setattr__(self, "values", freeze(self.values, "FrozenContext.values"))
 
 
 class ContextStore(ABC):
-    """Persists the latest known FrozenContext of each entity, so that each
-    evaluate() starts from the entity's previous state."""
+    """Persists the latest FrozenContext of each entity.
+
+    save_all() is the only write: it saves the contexts of one evaluation
+    atomically. For each context, the version must be strictly greater than
+    the version stored for its entity; if one is not, nothing is saved and
+    StaleContextError is raised. The version check and the writes must be
+    atomic with respect to every other writer of the store.
+    """
 
     @abstractmethod
     def get_latest(self, entity_id: str) -> FrozenContext | None: ...
 
     @abstractmethod
-    def save(self, frozen: FrozenContext) -> None: ...
+    def save_all(self, contexts: Sequence[FrozenContext]) -> None: ...
+
+    def save(self, frozen: FrozenContext) -> None:
+        """Save one context: same as save_all([frozen])."""
+        self.save_all((frozen,))
+
+
+def check_contexts(contexts: Iterable[FrozenContext]) -> tuple[FrozenContext, ...]:
+    """Valide l'argument de save_all : des FrozenContext, au plus un par entité."""
+    items = tuple(contexts)
+    seen: set[str] = set()
+    for ctx in items:
+        if not isinstance(ctx, FrozenContext):
+            raise TypeError(
+                f"save_all() expects FrozenContext objects; got {type(ctx).__name__}"
+            )
+        if ctx.entity_id in seen:
+            raise ValueError(
+                f"save_all(): two contexts for entity {ctx.entity_id!r} in one call"
+            )
+        seen.add(ctx.entity_id)
+    return items
 
 
 class InMemoryContextStore(ContextStore):
-    """Unbounded in-memory store: the latest FrozenContext of each entity.
+    """In-memory store: the latest FrozenContext of each entity.
 
-    No cap, TTL or eviction is applied, so memory grows with the number of
-    distinct entity identifiers. This implementation suits tests, demos and
-    prototypes; an application that needs a retention policy must define it
-    in its storage adapter.
+    Contexts are never evicted: evicting one would restart its entity at
+    version 1 and break the strictly increasing versions that protect against
+    lost updates. Retention belongs to durable stores.
     """
 
     def __init__(self) -> None:
@@ -61,71 +105,66 @@ class InMemoryContextStore(ContextStore):
         self._lock = threading.Lock()
 
     def get_latest(self, entity_id: str) -> FrozenContext | None:
-        return self._latest.get(entity_id)
-
-    def save(self, frozen: FrozenContext) -> None:
-        # Comparaison et écriture atomiques (C1). Le store rend l'objet même
-        # (tests/test_context.py : `retrieved is frozen`) : aucune copie ici.
         with self._lock:
-            current = self._latest.get(frozen.entity_id)
-            if current is not None and frozen.version <= current.version:
-                raise StaleContextError(
-                    frozen.entity_id, current.version, frozen.version
-                )
-            self._latest[frozen.entity_id] = frozen
+            return self._latest.get(entity_id)
+
+    def save_all(self, contexts: Sequence[FrozenContext]) -> None:
+        items = check_contexts(contexts)
+        with self._lock:
+            for ctx in items:
+                current = self._latest.get(ctx.entity_id)
+                if current is not None and ctx.version <= current.version:
+                    raise StaleContextError(ctx.entity_id, current.version, ctx.version)
+            for ctx in items:
+                self._latest[ctx.entity_id] = ctx
 
 
 class EvaluationContext:
-    """Mutable. Lives only during one call to engine.evaluate()."""
+    """Mutable context of one entity during one evaluation.
+
+    Rule actions read it with get() and write it with set() (or by returning
+    a dict of deltas). Values must belong to the value universe; the engine
+    freezes them after each rule, and a value it cannot freeze is an error of
+    that rule.
+    """
+
     __slots__ = ("entity_id", "_base_version", "_values")
 
     def __init__(
         self,
         entity_id: str,
         base_version: int = 0,
-        values: dict[str, Any] | None = None,
+        values: dict[Any, Any] | None = None,
     ) -> None:
         self.entity_id = entity_id
         self._base_version = base_version
         self._values = values if values is not None else {}
 
-    def get(self, key: str, default: Any = None) -> Any:
+    @property
+    def base_version(self) -> int:
+        """Version of the saved context this evaluation started from (0 if none)."""
+        return self._base_version
+
+    def get(self, key: Any, default: Any = None) -> Any:
         return self._values.get(key, default)
 
-    def set(self, key: str, value: Any) -> None:
+    def set(self, key: Any, value: Any) -> None:
         self._values[key] = value
-
-    def commit(self, causality: tuple[UUID, ...], clock) -> FrozenContext:
-        """Freeze the current context into an immutable FrozenContext.
-
-        The version is incremented from ``self._base_version``. The timestamp
-        is read from ``clock.now()``, never from ``time.time()``. The values are
-        deeply frozen, like ``Fact.payload``.
-        """
-        return FrozenContext(
-            entity_id=self.entity_id,
-            version=self._base_version + 1,
-            # deepcopy et non .copy() : une valeur imbriquée (liste, dict)
-            # mutée en place après coup ne doit pas pouvoir corrompre
-            # rétroactivement ce FrozenContext déjà figé. .copy() est
-            # superficiel. Trouvé en revue croisée (Kimi, confirmé par
-            # ChatGPT/Qwen/Grok) — 2026-08.
-            values=_freeze(self._values),
-            causality=causality,
-            timestamp=clock.now(),
-        )
 
 
 class FactStore(ABC):
-    """Append-only fact storage, indexed by entity and time."""
+    """Append-only fact storage, indexed by entity and time.
+
+    Appending a known fact_id again replaces the stored fact without a
+    duplicate and keeps its position. query() returns facts in insertion
+    order, since and until included (each a finite Decimal or an int).
+    """
 
     @abstractmethod
-    def append(self, fact: Fact) -> None:
-        ...
+    def append(self, fact: Fact) -> None: ...
 
     @abstractmethod
-    def get(self, fact_id: UUID) -> Fact | None:
-        ...
+    def get(self, fact_id: UUID) -> Fact | None: ...
 
     @abstractmethod
     def query(
@@ -133,49 +172,51 @@ class FactStore(ABC):
         entity_id: str,
         since: Decimal | None = None,
         until: Decimal | None = None,
-    ) -> tuple[Fact, ...]:
-        ...
+    ) -> tuple[Fact, ...]: ...
+
+
+def check_bound(value: Any, name: str) -> Decimal | None:
+    """Borne de FactStore.query : None, un int ou un Decimal fini."""
+    if value is None:
+        return None
+    if type(value) is int:
+        return Decimal(value)
+    return check_timestamp(value, name)
 
 
 class InMemoryFactStore(FactStore):
     """In-memory fact store bounded by a number of facts (ring buffer).
 
     ``max_facts`` defaults to 100,000; when it is full, the oldest fact is
-    evicted. The bound applies to the number of facts, not to their total
-    size in bytes. It does not set the retention of contexts, nor of traces
-    that an adapter may keep.
+    evicted. Every operation holds the store's lock, so query() sees a
+    consistent state even with concurrent append().
     """
 
     def __init__(self, max_facts: int = 100_000) -> None:
-        if max_facts < 1:
-            # deque(maxlen=0) fait planter le premier append() avec un
-            # IndexError obscur (popleft sur deque vide) plutôt qu'un message
-            # clair. Trouvé en revue (DeepSeek/Qwen) — 2026-08.
-            raise ValueError("max_facts must be >= 1")
+        if type(max_facts) is not int or max_facts < 1:
+            raise ValueError("max_facts must be an int >= 1")
         self._facts: dict[UUID, Fact] = {}
         self._order: deque[UUID] = deque(maxlen=max_facts)
+        self._lock = threading.Lock()
 
     def append(self, fact: Fact) -> None:
-        if fact.fact_id in self._facts:
-            # Fait déjà connu (ex : même événement redélivré deux fois en
-            # amont, livraison "at-least-once") — mise à jour de la valeur
-            # SANS dupliquer l'entrée dans _order. Sinon : la même fact_id
-            # occupe deux positions dans _order ; quand la première atteint
-            # le front et déclenche une éviction, `del self._facts[oldest]`
-            # supprime l'unique entrée du dict, mais la seconde position
-            # dans _order pointe encore vers cet id désormais absent —
-            # query() lève alors KeyError sur un fact_id pourtant "présent"
-            # dans _order. Trouvé en test adversarial (2026-09).
+        if not isinstance(fact, Fact):
+            raise TypeError(f"append() expects a Fact; got {type(fact).__name__}")
+        with self._lock:
+            if fact.fact_id in self._facts:
+                self._facts[fact.fact_id] = fact
+                return
+            if len(self._order) == self._order.maxlen:
+                oldest = self._order.popleft()
+                del self._facts[oldest]
             self._facts[fact.fact_id] = fact
-            return
-        if len(self._order) == self._order.maxlen:
-            oldest = self._order.popleft()
-            del self._facts[oldest]
-        self._facts[fact.fact_id] = fact
-        self._order.append(fact.fact_id)
+            self._order.append(fact.fact_id)
 
     def get(self, fact_id: UUID) -> Fact | None:
-        return self._facts.get(fact_id)
+        if type(fact_id) is not UUID:
+            return None
+        with self._lock:
+            return self._facts.get(fact_id)
 
     def query(
         self,
@@ -183,14 +224,14 @@ class InMemoryFactStore(FactStore):
         since: Decimal | None = None,
         until: Decimal | None = None,
     ) -> tuple[Fact, ...]:
-        result = []
-        for fid in self._order:
-            fact = self._facts[fid]
-            if fact.entity_id != entity_id:
-                continue
-            if since is not None and fact.timestamp < since:
-                continue
-            if until is not None and fact.timestamp > until:
-                continue
-            result.append(fact)
-        return tuple(result)
+        since = check_bound(since, "since")
+        until = check_bound(until, "until")
+        with self._lock:
+            facts = [self._facts[fid] for fid in self._order]
+        return tuple(
+            f for f in facts
+            if f.entity_id == entity_id
+            and (since is None or f.timestamp >= since)
+            and (until is None or f.timestamp <= until)
+        )
+

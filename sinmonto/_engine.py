@@ -1,496 +1,586 @@
-"""AlphaIndex (indexation des règles), DecisionEngine (add_rule, compile,
-evaluate) — le cycle complet en 10 étapes (docs/core-spec.md).
+"""EngineConfig, AlphaIndex, DecisionEngine (note de conception 0.2, §3).
 
-Historique des corrections d'intégration (voir CHANGELOG.md pour le
-détail complet — problème trouvé, comment, comment corrigé) :
-
-- Rule unifiée avec _dsl.py (un seul Rule, pas deux implémentations qui ne
-  s'accordaient pas).
-- ctx.commit() corrigé pour matcher la signature réelle de _context.py.
-- ConditionTrace réelle utilisée au lieu d'une trace plate synthétique.
-- Persistance du contexte entre évaluations (ContextStore) — sans ça, deux
-  signaux pour la même entité repartaient d'un contexte vierge à chaque fois.
-- Tie-breaking déterministe : AlphaIndex.match() retourne un set, dont
-  l'ordre d'itération n'est pas garanti (hash randomization) — la liste de
-  candidats est reconstruite dans l'ordre de self._rule_order (déjà une
-  liste ordonnée par insertion) avant le tri par priorité, pour que le tri
-  stable préserve vraiment l'ordre d'insertion en cas d'égalité (Q4).
-- entity_id vient de signal.entity_id, plus d'un "global" arbitraire pour
-  les signaux sans fact (timers) — Signal l'exige maintenant explicitement.
-- add_rule() valide le type de la condition et lève InvalidConditionError
-  au lieu de laisser fuir une AttributeError brute plus tard.
-
-Revue croisée multi-IA du 2026-08 (ChatGPT, Grok, DeepSeek, Kimi, Qwen,
-Meta AI) — corrections d'atomicité et de causalité :
-- Reload de previous.values et commit() : deepcopy au lieu d'une copie
-  superficielle (une valeur imbriquée mutée ne corrompt plus rétroactivement
-  un FrozenContext déjà figé).
-- Snapshot/restore de ctx._values autour de chaque rule.evaluate() : une
-  action qui appelle ctx.set() directement puis plante ne laisse plus sa
-  mutation survivre au commit final. except Exception reste tel quel
-  (ne PAS élargir à BaseException — SystemExit/KeyboardInterrupt doivent
-  rester interruptibles ; élargir n'aurait de toute façon rien changé au
-  problème d'atomicité, la mutation a déjà eu lieu avant que l'exception
-  ne soit levée).
-  Depuis l'audit A2 (2026-12-05, finding A7) : le point de restauration est
-  l'état gelé (_freeze), pris avant la première règle du hop puis après
-  chaque règle, dans son try. Un contexte que le commit ne saurait pas
-  geler devient une erreur de cette règle au lieu d'une exception brute
-  hors politique.
-- Temps injecté validé avant chaque save() (audit A2, finding E3) : now()
-  doit renvoyer un Decimal fini qui ne recule pas pour l'entité, sinon
-  ClockError (_check_timestamp).
-- causality : (fact.fact_id, *fact.causality) pour un fait au lieu de
-  fact.causality seul ; (signal.signal_id,) pour un timer au lieu de ().
-
-Cascade de signaux dérivés câblée (2026-09), synthèse de revue croisée
-5 IA (Kimi, ChatGPT/Luna, Grok, Gemini, Qwen) sur la mission ouverte
-depuis 2026-08 — voir CHANGELOG.md pour le détail complet :
-- File FIFO locale à evaluate() (consensus unanime des 5, déjà verrouillé
-  par docs/core-spec.md "jamais réinjectés dans le même cycle") :
-  chaque hop est un cycle d'évaluation complet avec son propre commit(),
-  tous orchestrés dans ce seul appel Python. Aucune Decision n'est
-  assemblée avant épuisement complet de la file — résout la tension de
-  l'ancien §10 (docs/core-spec.md) où l'étape 9 ("Decision assemblée
-  et retournée") précédait l'étape 10 ("file traitée après").
-- max_derived_depth dépassé : gouverné par rule_error_policy, comme le
-  reste d'EngineRuntimeError (déjà le cas pour RuleEvaluationError) plutôt
-  qu'un axe de policy séparé — fail_loud lève MaxDerivedDepthExceededError,
-  continue/fail_fast tracent (rule_id="__max_derived_depth__") et mettent
-  has_errors=True sans jamais abandonner silencieusement un signal.
-- causality par hop : (fact.fact_id, *fact.causality) ou (signal_id,) pour
-  CE hop, préfixé à la causality du hop parent — généralisation directe de
-  la formule racine existante (parent = () pour la racine), transportée
-  explicitement dans la file plutôt que relue via
-  ContextStore.get_latest(entity_id), pour rester correcte si un signal
-  dérivé cible une entity_id différente de son parent.
-- RuleTrace gagne hop/trigger_signal_id (défauts rétrocompatibles) pour
-  distinguer deux évaluations du même rule_id à des hops différents.
-
-Test sur téléphone : `python3 -m sinmonto._engine` depuis le dossier
-parent de sinmonto/.
+Cycle d'evaluate() : la cascade de signaux dérivés est traitée dans une file
+FIFO ; les contextes vivent dans un ensemble de travail (un par entité) et
+sont enregistrés en une seule opération atomique à la fin (save_all). Une
+erreur qui remonte à l'appelant (StaleContextError, ClockError,
+FactSchemaError, fail_loud) n'enregistre donc rien.
 """
 
 from __future__ import annotations
 
-import uuid
+import hashlib
 import threading
+import uuid
 from collections import deque
+from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Iterable, Mapping
 
-from ._core import Clock, Decision, Effect, Fact, ManualClock, Signal, _freeze, _thaw
+from . import codec
 from ._context import (
     ContextStore,
     EvaluationContext,
     FactStore,
+    FrozenContext,
     InMemoryContextStore,
     InMemoryFactStore,
 )
-from ._dsl import CompositeCondition, FieldCondition, Rule
-from ._trace import ConditionTrace, DecisionTrace, RuleTrace
+from ._core import Clock, Decision, Effect, EvaluationResult, Fact, ManualClock, Signal
+from ._dsl import (
+    CompositeCondition,
+    FieldCondition,
+    Rule,
+    check_priority,
+    leaves,
+    names,
+)
 from ._exceptions import (
     ClockError,
     DuplicateRuleError,
     EngineAlreadyCompiledError,
+    EngineConfigurationError,
     EngineNotCompiledError,
     InvalidConditionError,
+    InvalidEffectError,
     MaxDerivedDepthExceededError,
     RuleEvaluationError,
 )
+from ._schema import FactSchema, check_rule, condition_truths, field_states
+from ._trace import ConditionTrace, DecisionTrace, HopTrace, RuleTrace
+from ._truth import Truth
+from ._values import EMPTY_MAP, _FrozenMap, freeze, thaw
 
-def _check_timestamp(timestamp: Any, previous: Any, entity_id: str) -> None:
-    """Valide le temps injecté avant l'enregistrement d'un hop (finding E3,
-    audit A2, 2026-12-05). Avant 0.1.0, ClockError (« temps injecté
-    invalide ou non monotone ») était annoncée sans jamais être levée : la
-    valeur de now() était recopiée telle quelle, float ou None compris, et
-    pouvait reculer.
+_POLICIES = ("continue", "fail_fast", "fail_loud")
+_TRACE_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://github.com/RuleLabs/sinmonto/trace-id/1")
+_NO_CONDITION = ConditionTrace("none", "(no condition: always true)", Truth.TRUE)
 
-    - now() doit renvoyer un Decimal fini ;
-    - il ne recule pas par rapport au dernier contexte enregistré de l'entité
-      (égalité permise : les hops d'une même cascade partagent souvent le
-      même instant).
+
+@dataclass(frozen=True, slots=True)
+class EngineConfig:
+    """Runtime configuration of a DecisionEngine.
+
+    rule_error_policy: "continue" (default: a failing rule is traced, the
+    others run), "fail_fast" (the remaining rules of the hop are skipped) or
+    "fail_loud" (the error reaches the caller and nothing is saved).
+    max_derived_depth: maximum depth of derived signals (int >= 0, default 3).
     """
-    if not isinstance(timestamp, Decimal) or not timestamp.is_finite():
-        raise ClockError(
-            "Clock.now() must return a finite Decimal; "
-            f"got {timestamp!r} ({type(timestamp).__name__})"
-        )
-    if previous is None:
-        return
-    before = previous.timestamp
-    if isinstance(before, Decimal) and before.is_finite() and timestamp < before:
-        raise ClockError(
-            f"non-monotonic clock for entity {entity_id!r}: now() = "
-            f"{timestamp}, earlier than the last saved context ({before})"
-        )
 
+    rule_error_policy: str = "continue"
+    max_derived_depth: int = 3
 
-_NO_CONDITION_TRACE = ConditionTrace(
-    kind="none", description="(no condition: always true)", result=True
-)
+    def __post_init__(self) -> None:
+        if self.rule_error_policy not in _POLICIES:
+            raise EngineConfigurationError(
+                f"rule_error_policy must be one of {', '.join(_POLICIES)}; "
+                f"got {self.rule_error_policy!r}"
+            )
+        depth = self.max_derived_depth
+        if type(depth) is not int or depth < 0:
+            raise EngineConfigurationError(
+                f"max_derived_depth must be an int >= 0; got {depth!r}"
+            )
 
 
 class AlphaIndex:
-    """Index of rules by referenced field name only: it returns a superset of
-    the candidate rules, never the final match. match() returns a set, not
-    an order: the caller (DecisionEngine.evaluate) rebuilds a deterministic
-    order."""
+    """Index of rules by the fields their condition references.
+
+    A rule whose condition is not FALSE on an empty fact (no condition, an
+    empty AND, a NOT of a field condition...) is a candidate for every fact;
+    any other rule is indexed on its fields. A condition depends only on the
+    fields it references, so match() returns every rule whose condition is
+    not FALSE on the fact: a superset of the rules that fire, never less.
+    """
 
     def __init__(self) -> None:
-        self._field_index: dict[str, set[str]] = {}
-        self._unindexed: set[str] = set()
-        self._optimized: bool = False
-
-    @staticmethod
-    def _extract_fields(condition: "FieldCondition | CompositeCondition") -> set[str]:
-        if isinstance(condition, FieldCondition):
-            return {condition.field_name}
-        fields: set[str] = set()
-        for child in condition.children:
-            fields |= AlphaIndex._extract_fields(child)
-        return fields
-
-    @staticmethod
-    def _contains_not(condition: "FieldCondition | CompositeCondition") -> bool:
-        if isinstance(condition, FieldCondition):
-            return False
-        if condition.kind == "not":
-            return True
-        return any(AlphaIndex._contains_not(child) for child in condition.children)
+        self._field_index: dict[Any, set[str]] = {}
+        self._always: set[str] = set()
 
     def index_rule(self, rule_id: str, condition: "FieldCondition | CompositeCondition | None") -> None:
-        if condition is None:
-            self._unindexed.add(rule_id)
+        if condition is None or condition.evaluate(None).truth is not Truth.FALSE:
+            self._always.add(rule_id)
             return
-        if self._contains_not(condition):
-            # NOT peut matcher précisément quand un champ est ABSENT
-            # (~(Field("vip") == True) vaut True si "vip" n'existe pas dans
-            # le fait). Indexer sur la présence de ce champ violerait le
-            # contrat de cette classe ("un sur-ensemble de candidates,
-            # jamais un sous-ensemble") : la règle deviendrait candidate
-            # uniquement quand son champ est présent, donc jamais évaluée
-            # dans exactement le cas où elle doit matcher. Trouvé en test
-            # adversarial (2026-09) : rule_traces=() pour un fait sans
-            # "vip", alors que la condition elle-même vaut True dessus.
-            # Pas de tentative d'indexation fine (ex : NOT sous un AND avec
-            # un autre champ positif qui rendrait l'indexation sûre) —
-            # gardé simple et sûr, sélectivité plus fine différée à v1.1+
-            # comme optimize() le documente déjà.
-            self._unindexed.add(rule_id)
-            return
-        fields = self._extract_fields(condition)
-        if not fields:
-            self._unindexed.add(rule_id)
-            return
-        for field_name in fields:
-            self._field_index.setdefault(field_name, set()).add(rule_id)
+        for leaf in leaves(condition):
+            self._field_index.setdefault(leaf.field_name, set()).add(rule_id)
 
-    def match(self, fact: Fact) -> set[str]:
-        candidates: set[str] = set(self._unindexed)
-        for field_name in fact.payload:
-            if field_name in self._field_index:
-                candidates |= self._field_index[field_name]
+    def match(self, fact: Fact | None) -> set[str]:
+        candidates = set(self._always)
+        if fact is not None:
+            for name in fact.payload:
+                ids = self._field_index.get(name)
+                if ids:
+                    candidates |= ids
         return candidates
 
-    def optimize(self) -> None:
-        """No-op in this version (kept for a future selectivity-based ordering)."""
-        self._optimized = True
+
+class _Info:
+    """Ce que le moteur retient d'une règle enregistrée."""
+
+    __slots__ = ("rule", "rule_id", "condition", "on", "on_signal", "emits",
+                 "writes", "derives", "rank", "leaves")
+
+    def __init__(self, rule: Any, index: int) -> None:
+        rule_id = getattr(rule, "rule_id", None)
+        if type(rule_id) is not str or not rule_id:
+            raise EngineConfigurationError(
+                f"a rule must have a non-empty str rule_id; got {rule_id!r}"
+            )
+        if not callable(getattr(rule, "evaluate", None)):
+            raise EngineConfigurationError(
+                f"rule {rule_id!r} must implement evaluate(ctx, fact)"
+            )
+        priority = check_priority(getattr(rule, "priority", None), f"priority of rule {rule_id!r}")
+        condition = getattr(rule, "condition", None)
+        if condition is not None and not isinstance(condition, (FieldCondition, CompositeCondition)):
+            raise InvalidConditionError(
+                f"condition of rule '{rule_id}' must be None, FieldCondition or "
+                f"CompositeCondition; got {type(condition).__name__}"
+            )
+        self.rule = rule
+        self.rule_id = rule_id
+        self.condition = condition
+        self.on = names(getattr(rule, "on", None), f"on of rule {rule_id!r}", allow_empty=False)
+        self.on_signal = names(getattr(rule, "on_signal", None),
+                               f"on_signal of rule {rule_id!r}", allow_empty=False)
+        self.emits = names(getattr(rule, "emits", None), f"emits of rule {rule_id!r}",
+                           allow_empty=True)
+        self.writes = names(getattr(rule, "writes", None), f"writes of rule {rule_id!r}",
+                            allow_empty=True)
+        derives = getattr(rule, "derives", None)
+        if derives is not None and type(derives) is not bool:
+            raise EngineConfigurationError(
+                f"derives of rule {rule_id!r} must be True, False or None"
+            )
+        self.derives = derives
+        self.rank = (-priority, index)
+        self.leaves = list(leaves(condition))
+
+    def in_scope(self, signal: Signal, fact: Fact | None) -> bool:
+        if self.on is not None and (fact is None or fact.fact_type not in self.on):
+            return False
+        if self.on_signal is not None and signal.signal_type not in self.on_signal:
+            return False
+        return True
+
+    def describe(self) -> list[Any]:
+        cls = type(self.rule)
+        kind = "sinmonto.Rule" if cls is Rule else f"{cls.__module__}.{cls.__qualname__}"
+        return [
+            kind,
+            self.rule_id,
+            -self.rank[0],
+            _sorted(self.on),
+            _sorted(self.on_signal),
+            _condition_struct(self.condition),
+            _sorted(self.emits),
+            _sorted(self.writes),
+            self.derives,
+        ]
+
+
+def _sorted(values: Iterable[str] | None) -> list[str] | None:
+    return None if values is None else sorted(values)
+
+
+def _condition_struct(condition: Any) -> Any:
+    if condition is None:
+        return None
+    if isinstance(condition, FieldCondition):
+        return ["field", condition.field_name, condition.operator, condition.reference]
+    return [condition.kind, [_condition_struct(c) for c in condition.children]]
+
+
+class _Entry:
+    """Contexte de travail d'une entité pendant une cascade."""
+
+    __slots__ = ("base_version", "values", "causality", "timestamp")
+
+    def __init__(self, base: FrozenContext | None) -> None:
+        self.base_version = base.version if base is not None else 0
+        self.values = base.values if base is not None else EMPTY_MAP
+        self.causality = base.causality if base is not None else ()
+        self.timestamp = base.timestamp if base is not None else None
+
+
+def _changed_keys(before: Mapping[Any, Any], after: Mapping[Any, Any]) -> list[Any]:
+    changed = [k for k in before if k not in after]
+    for k, v in after.items():
+        if k not in before or codec._encode_frozen(before[k]) != codec._encode_frozen(v):
+            changed.append(k)
+    return changed
 
 
 class DecisionEngine:
+    """Explainable, deterministic rule engine.
+
+    Register rules with add_rule() (or the @rule decorator), call compile()
+    once, then evaluate() signals. clock defaults to ManualClock(), the stores
+    to the in-memory implementations, config to EngineConfig(). schemas is an
+    optional list of FactSchema, at most one per fact type.
+    """
+
     def __init__(
         self,
         clock: Clock | None = None,
         fact_store: FactStore | None = None,
         context_store: ContextStore | None = None,
+        *,
+        config: EngineConfig | None = None,
+        schemas: Iterable[FactSchema] | None = None,
     ) -> None:
         self._clock: Clock = clock if clock is not None else ManualClock()
         self._fact_store: FactStore = fact_store if fact_store is not None else InMemoryFactStore()
         self._context_store: ContextStore = (
             context_store if context_store is not None else InMemoryContextStore()
         )
-        self._rules: dict[str, Rule] = {}
-        self._rule_order: list[str] = []
-        self._compiled: bool = False
-        self._alpha_index = AlphaIndex()
-        self._lock = threading.RLock()
-        self._config: dict[str, Any] = {
-            "rule_error_policy": "continue",  # "continue" | "fail_fast" | "fail_loud"
-            "max_derived_depth": 3,
-        }
-
-    def add_rule(self, rule: Rule) -> None:
-        self._ensure_not_compiled()
-        if rule.rule_id in self._rules:
-            raise DuplicateRuleError(f"rule_id already registered: {rule.rule_id}")
-        if rule.condition is not None and not isinstance(
-            rule.condition, (FieldCondition, CompositeCondition)
-        ):
-            raise InvalidConditionError(
-                f"condition of rule '{rule.rule_id}' must be None, "
-                f"FieldCondition or CompositeCondition; got "
-                f"{type(rule.condition).__name__}"
+        if config is None:
+            config = EngineConfig()
+        elif not isinstance(config, EngineConfig):
+            raise EngineConfigurationError(
+                f"config must be an EngineConfig; got {type(config).__name__}"
             )
-        self._rules[rule.rule_id] = rule
-        self._rule_order.append(rule.rule_id)
-        self._alpha_index.index_rule(rule.rule_id, rule.condition)
+        self._config = config
+        self._schemas: dict[str, FactSchema] = {}
+        for schema in schemas or ():
+            if not isinstance(schema, FactSchema):
+                raise EngineConfigurationError(
+                    f"schemas must contain FactSchema objects; got {type(schema).__name__}"
+                )
+            if schema.fact_type in self._schemas:
+                raise EngineConfigurationError(
+                    f"two schemas for fact type {schema.fact_type!r}"
+                )
+            self._schemas[schema.fact_type] = schema
+        self._infos: dict[str, _Info] = {}
+        self._rules: dict[str, Any] = {}
+        self._compiled = False
+        self._index = AlphaIndex()
+        self._analysis: dict[str, frozenset[Truth]] = {}
+        self._fingerprint = ""
+        self._lock = threading.RLock()
+
+    # --- configuration ---------------------------------------------------
+
+    @property
+    def config(self) -> EngineConfig:
+        return self._config
+
+    @property
+    def schemas(self) -> Mapping[str, FactSchema]:
+        """The schemas by fact type (read-only)."""
+        return MappingProxyType(self._schemas)
+
+    @property
+    def rules(self) -> Mapping[str, Any]:
+        """The registered rules by rule_id, in registration order (read-only)."""
+        return MappingProxyType(self._rules)
+
+    @property
+    def fingerprint(self) -> str:
+        """SHA-256 of the declarative part of the engine (rules in order,
+        scopes, conditions, declarations, schemas, configuration); set by
+        compile(). Rule actions are code and are identified by their rule_id."""
+        self._ensure_compiled("fingerprint")
+        return self._fingerprint
+
+    def add_rule(self, rule: Any) -> None:
+        with self._lock:
+            if self._compiled:
+                raise EngineAlreadyCompiledError("Cannot add a rule after compile().")
+            info = _Info(rule, len(self._infos))
+            if info.rule_id in self._infos:
+                raise DuplicateRuleError(f"rule_id already registered: {info.rule_id}")
+            self._infos[info.rule_id] = info
+            self._rules[info.rule_id] = rule
 
     def compile(self) -> None:
-        if self._compiled:
-            # Finding A9 (audit A2, 2026-12-05) : un second compile() levait
-            # le message de add_rule(), « Impossible d'ajouter une règle ».
-            raise EngineAlreadyCompiledError(
-                "compile() has already been called on this engine."
-            )
-        self._alpha_index.optimize()
-        self._compiled = True
+        """Check every rule against the schemas, build the index and the
+        analysis, and lock the configuration."""
+        with self._lock:
+            if self._compiled:
+                raise EngineAlreadyCompiledError(
+                    "compile() has already been called on this engine."
+                )
+            analysis: dict[str, frozenset[Truth]] = {}
+            index = AlphaIndex()
+            for info in self._infos.values():
+                covered = self._covering_schemas(info)
+                if covered is not None:
+                    check_rule(info.rule_id, info.leaves, covered)
+                states = {leaf.field_name: field_states(leaf.field_name, covered)
+                          for leaf in info.leaves}
+                analysis[info.rule_id] = condition_truths(info.condition, info.leaves, states)
+                index.index_rule(info.rule_id, info.condition)
+            description = [
+                "sinmonto-engine", 1,
+                [self._config.rule_error_policy, self._config.max_derived_depth],
+                [self._schemas[t].describe() for t in sorted(self._schemas)],
+                [info.describe() for info in self._infos.values()],
+            ]
+            self._fingerprint = hashlib.sha256(
+                codec.encode(description).encode("ascii")
+            ).hexdigest()
+            self._analysis = analysis
+            self._index = index
+            self._compiled = True
+
+    def analysis(self) -> Mapping[str, frozenset[Truth]]:
+        """For each rule, the truth values its condition can take on valid
+        facts of its scope. Sound: a value the condition can take is always
+        listed (a listed value may be impossible because of correlations
+        between values)."""
+        self._ensure_compiled("analysis()")
+        return MappingProxyType(dict(self._analysis))
+
+    def _covering_schemas(self, info: _Info) -> list[FactSchema] | None:
+        if info.on is None:
+            return None
+        schemas = [self._schemas.get(t) for t in sorted(info.on)]
+        if any(s is None for s in schemas):
+            return None
+        return schemas  # type: ignore[return-value]
+
+    # --- évaluation --------------------------------------------------------
 
     def evaluate(self, signal: Signal) -> Decision:
-        # Verrou d'instance réentrant (DEC-5) : deux evaluate() du même moteur
-        # ne s'entrelacent pas. Il ne protège pas deux moteurs qui partagent
-        # un store : c'est le rôle de StaleContextError dans save().
+        """Evaluate a signal and its cascade of derived signals; return the
+        Decision. The contexts of the cascade are saved in one atomic
+        save_all() at the end."""
         with self._lock:
             return self._evaluate(signal)
 
     def _evaluate(self, signal: Signal) -> Decision:
-        self._ensure_compiled()
+        self._ensure_compiled("evaluate()")
+        if not isinstance(signal, Signal):
+            raise TypeError(f"evaluate() expects a Signal; got {type(signal).__name__}")
+        if signal.fact is not None:
+            schema = self._schemas.get(signal.fact.fact_type)
+            if schema is not None:
+                schema.validate(signal.fact.payload)
 
-        max_depth: int = self._config["max_derived_depth"]
-        rule_error_policy = self._config["rule_error_policy"]
-
-        # File FIFO locale à CET appel — aucun état de cascade ne survit
-        # entre deux evaluate(). Chaque élément porte la causality de son
-        # PARENT (tuple explicite, pas relu via ContextStore.get_latest
-        # par entity_id : un signal dérivé peut viser une entity_id
-        # différente de son parent, auquel cas ce rechargement irait
-        # chercher un contexte sans rapport avec la cascade en cours).
-        # () pour le hop racine : sa propre contribution (calculée en
-        # début de boucle) n'a rien devant elle.
-        # deque, pas list : popleft() est O(1) ; list.pop(0) est O(n), donc
-        # O(n²) cumulé sur une cascade large. Mesuré en benchmark (2026-09,
-        # Grok) : effet sous-linéaire mais réel dès quelques milliers de
-        # signaux dérivés dans une même cascade.
-        queue: deque[tuple[Signal, int, tuple[uuid.UUID, ...]]] = deque([(signal, 0, ())])
-
-        all_effects: list[Effect] = []
+        policy = self._config.rule_error_policy
+        max_depth = self._config.max_derived_depth
+        queue: deque[tuple[Signal, int, tuple[uuid.UUID, ...], uuid.UUID | None]] = deque(
+            [(signal, 0, (), None)]
+        )
+        working: dict[str, _Entry] = {}
+        effects: list[Effect] = []
         rule_traces: list[RuleTrace] = []
-        evaluation_order: list[str] = []
+        unknown: list[RuleTrace] = []
+        order: list[str] = []
+        hops: list[tuple[uuid.UUID, str, int, uuid.UUID | None, str]] = []
         has_errors = False
 
         while queue:
-            current_signal, depth, parent_causality = queue.popleft()
-            fact = current_signal.fact
-
+            sig, depth, parent_causality, parent_id = queue.popleft()
+            hops.append((sig.signal_id, sig.entity_id, depth, parent_id, "evaluated"))
+            fact = sig.fact
             if fact is not None:
                 self._fact_store.append(fact)
+            own = (fact.fact_id, *fact.causality) if fact is not None else (sig.signal_id,)
+            causality = own + parent_causality
+            entity_id = sig.entity_id
+            entry = working.get(entity_id)
+            if entry is None:
+                entry = _Entry(self._context_store.get_latest(entity_id))
+                working[entity_id] = entry
+            ctx = EvaluationContext(entity_id, entry.base_version, thaw(entry.values))
+            snapshot = entry.values
 
-            # Contribution causale de CE hop, préfixée à la lignée du
-            # parent — généralisation directe de la formule qui existait
-            # déjà pour la racine (parent_causality = () dans ce cas,
-            # donc le résultat est identique à avant pour un evaluate()
-            # sans cascade).
-            own_contribution = (
-                (fact.fact_id, *fact.causality) if fact is not None
-                else (current_signal.signal_id,)
-            )
-            this_hop_causality = own_contribution + parent_causality
-
-            entity_id = current_signal.entity_id
-
-            # Persistance du contexte : reprend le dernier FrozenContext
-            # connu de CETTE entité (docs/core-spec.md). Rechargé à
-            # chaque hop, y compris pour la racine — un hop dérivé doit voir
-            # les context_delta déjà committés par le hop précédent.
-            previous = self._context_store.get_latest(entity_id)
-            if previous is not None:
-                ctx = EvaluationContext(
-                    entity_id=entity_id,
-                    base_version=previous.version,
-                    # deepcopy et non dict(...) : previous.values contient
-                    # potentiellement des listes/dicts imbriqués qui, avec
-                    # une copie superficielle, resteraient partagés avec le
-                    # FrozenContext précédent — une mutation ici le
-                    # corromprait rétroactivement. Trouvé en revue croisée
-                    # (Qwen, Kimi).
-                    values=_thaw(previous.values),
-                )
-            else:
-                ctx = EvaluationContext(entity_id=entity_id)
-
-            if fact is not None:
-                candidate_ids = self._alpha_index.match(fact)
-            else:
-                candidate_ids = set(self._alpha_index._unindexed)
-
-            # Tie-breaking déterministe (Q4) : reconstruire la liste de
-            # candidats dans l'ordre de self._rule_order (une liste, ordre
-            # d'insertion garanti) avant de trier par priorité — sinon le
-            # tri stable préserverait l'ordre d'un set, qui n'est pas
-            # déterministe entre exécutions (hash randomization).
-            candidate_rules = [
-                self._rules[rid] for rid in self._rule_order if rid in candidate_ids
-            ]
-            candidate_rules.sort(key=lambda r: r.priority, reverse=True)
-
-            # Point de restauration du hop : l'état gelé avant la première
-            # règle. Si une action mute ctx (ctx.set(), mutation en place d'un
-            # objet imbriqué) puis plante, rien de cette mutation ne survit
-            # au commit — "une règle qui plante n'applique jamais
-            # partiellement son context_delta" (docs/core-spec.md §4).
-            # Trouvé en revue croisée (Kimi, Grok, Meta AI, Qwen) — 2026-08.
-            # L'état gelé est immuable : la restauration en tire une copie
-            # mutable neuve (_thaw), sans partage avec le point lui-même.
-            values_snapshot = _freeze(ctx._values) if ctx._values else None
-
-            for candidate_rule in candidate_rules:
-                evaluation_order.append(candidate_rule.rule_id)
-
+            for info in self._candidates(sig, fact):
+                order.append(info.rule_id)
                 try:
-                    result = candidate_rule.evaluate(ctx, fact)
-                    if result.matched:
+                    result = info.rule.evaluate(ctx, fact)
+                    truth = self._check_result(info, result)
+                    if truth is Truth.TRUE:
                         for key, value in result.context_delta.items():
                             ctx.set(key, value)
-                    # Gel de l'état produit par CETTE règle, dans le try
-                    # (finding A7, audit A2, 2026-12-05) : un contexte que le
-                    # commit ne saurait pas geler (structure cyclique, objet
-                    # non copiable, imbrication trop profonde) est une erreur
-                    # de cette règle, tracée et annulée selon la politique,
-                    # au lieu d'une exception brute qui sortait d'evaluate()
-                    # au commit ou avant la règle suivante. L'état gelé
-                    # devient le nouveau point de restauration. Une Rule non
-                    # déclenchée n'a pas exécuté son action : ctx est inchangé
-                    # et le point reste valide. Toute autre implémentation
-                    # (sous-classe, autre Evaluable) est regelée par prudence.
-                    if result.matched or type(candidate_rule) is not Rule:
-                        values_snapshot = _freeze(ctx._values) if ctx._values else None
+                        after = freeze(ctx._values, f"context of entity {entity_id!r}")
+                        self._check_declarations(info, result, snapshot, after)
+                        snapshot = after
+                    elif type(info.rule) is not Rule:
+                        ctx._values = thaw(snapshot)
                 except Exception as exc:
-                    # rollback — tout ou rien
-                    ctx._values = _thaw(values_snapshot) if values_snapshot is not None else {}
-                    rule_exc = RuleEvaluationError(
-                        candidate_rule.rule_id, exc, current_signal.signal_id
-                    )
-                    if rule_error_policy == "fail_loud":
-                        raise rule_exc from exc
+                    ctx._values = thaw(snapshot)
+                    if policy == "fail_loud":
+                        raise RuleEvaluationError(info.rule_id, exc, sig.signal_id) from exc
                     has_errors = True
                     rule_traces.append(RuleTrace(
-                        rule_id=candidate_rule.rule_id,
-                        matched=False,
-                        condition_tree=ConditionTrace(
-                            kind="error", description=f"crash: {exc}", result=False
-                        ),
-                        duration_ms=Decimal("0"),
-                        hop=depth,
-                        trigger_signal_id=current_signal.signal_id,
+                        info.rule_id, "error", None, depth, entity_id, sig.signal_id,
+                        f"{type(exc).__name__}: {exc}",
                     ))
-                    if rule_error_policy == "fail_fast":
-                        # Arrête les règles restantes de CE hop uniquement
-                        # (docs/core-spec.md : "arrête les règles
-                        # restantes de ce cycle") — les hops déjà enfilés
-                        # par des règles précédentes de ce même hop restent
-                        # valides et la cascade continue.
+                    if policy == "fail_fast":
                         break
                     continue
 
-                condition_tree = result.condition_trace or _NO_CONDITION_TRACE
-                rule_traces.append(RuleTrace(
-                    rule_id=candidate_rule.rule_id,
-                    matched=result.matched,
-                    condition_tree=condition_tree,
-                    duration_ms=Decimal("0"),  # mesure réelle : amélioration différée
-                    hop=depth,
-                    trigger_signal_id=current_signal.signal_id,
-                ))
-
-                if not result.matched:
+                tree = result.condition_trace
+                if tree is None:
+                    tree = _NO_CONDITION if truth is Truth.TRUE else ConditionTrace(
+                        "none", "(no condition trace)", truth)
+                outcome = ("matched" if truth is Truth.TRUE else
+                           "not_matched" if truth is Truth.FALSE else "unknown")
+                trace = RuleTrace(info.rule_id, outcome, tree, depth, entity_id, sig.signal_id)
+                rule_traces.append(trace)
+                if truth is Truth.UNKNOWN:
+                    unknown.append(trace)
+                if truth is not Truth.TRUE:
                     continue
-
-                all_effects.extend(result.effects)
-
-                for derived_signal in result.derived_signals:
+                effects.extend(result.effects)
+                for derived in result.derived_signals:
                     child_depth = depth + 1
                     if child_depth > max_depth:
-                        if rule_error_policy == "fail_loud":
+                        if policy == "fail_loud":
                             raise MaxDerivedDepthExceededError(
-                                signal_id=derived_signal.signal_id,
-                                depth=child_depth,
+                                signal_id=derived.signal_id, depth=child_depth,
                                 max_depth=max_depth,
                             )
-                        # continue/fail_fast : jamais silencieux — tracé
-                        # explicitement, has_errors=True, le signal dérivé
-                        # en cause est abandonné mais le reste de la
-                        # cascade (et les effets déjà produits) survit.
                         has_errors = True
-                        rule_traces.append(RuleTrace(
-                            rule_id="__max_derived_depth__",
-                            matched=False,
-                            condition_tree=ConditionTrace(
-                                kind="error",
-                                description=(
-                                    f"max_derived_depth ({max_depth}) "
-                                    f"exceeded: signal {derived_signal.signal_id} "
-                                    "dropped"
-                                ),
-                                result=False,
-                            ),
-                            duration_ms=Decimal("0"),
-                            hop=depth,
-                            trigger_signal_id=current_signal.signal_id,
-                        ))
+                        hops.append((derived.signal_id, derived.entity_id, child_depth,
+                                     sig.signal_id, "dropped"))
                         continue
-                    queue.append((derived_signal, child_depth, this_hop_causality))
+                    queue.append((derived, child_depth, causality, sig.signal_id))
 
-            # Commit de CE hop — jamais réinjecté dans le même cycle
-            # (docs/core-spec.md) : le hop suivant, s'il y en a un,
-            # rechargera ce FrozenContext fraîchement sauvegardé au tour
-            # suivant de la boucle `while queue`.
-            frozen = ctx.commit(causality=this_hop_causality, clock=self._clock)
-            # Avant save() : un temps refusé n'enregistre rien pour ce hop.
-            # ClockError remonte à l'appelant, quelle que soit
-            # rule_error_policy, comme StaleContextError (finding E3).
-            _check_timestamp(frozen.timestamp, previous, entity_id)
-            self._context_store.save(frozen)
+            now = self._clock.now()
+            if type(now) is not Decimal or not now.is_finite():
+                raise ClockError(
+                    "Clock.now() must return a finite Decimal; "
+                    f"got {now!r} ({type(now).__name__})"
+                )
+            if entry.timestamp is not None and now < entry.timestamp:
+                raise ClockError(
+                    f"non-monotonic clock for entity {entity_id!r}: now() = {now}, "
+                    f"earlier than its last known context ({entry.timestamp})"
+                )
+            entry.values = snapshot
+            entry.causality = causality
+            entry.timestamp = now
 
-        # Decision agrégée pour toute la cascade, assemblée seulement après
-        # épuisement complet de la file — plus jamais "Decision retournée
-        # puis file traitée après" (ancien §10, docs/core-spec.md).
-        # signal_id/entity_id restent ceux du signal RACINE tout du long
-        # (comme avant l'introduction de la cascade) : Decision représente
-        # le résultat de l'évaluation de CE signal-là, même si la cascade a
-        # traversé d'autres entity_id en chemin. Leurs propres FrozenContext
-        # sont bien committés et interrogeables via ContextStore, juste pas
-        # résumés en tête de cette Decision — pas de concept multi-entity
-        # dans le contrat public pour cette preview.
-        final_context = self._context_store.get_latest(signal.entity_id)
-        # Le hop racine (depth=0) tourne et committe toujours, quel que
-        # soit max_derived_depth (qui ne borne que les hops dérivés) :
-        # final_context est donc garanti non None ici.
-        assert final_context is not None
-        context_version = final_context.version
-
+        contexts = [
+            FrozenContext(
+                entity_id=eid,
+                version=entry.base_version + 1,
+                values=entry.values,
+                causality=entry.causality,
+                timestamp=entry.timestamp,
+            )
+            for eid, entry in working.items()
+        ]
+        self._context_store.save_all(contexts)
+        versions = _FrozenMap((c.entity_id, c.version) for c in contexts)
+        hop_traces = tuple(
+            HopTrace(sid, eid, d, pid, status,
+                     versions.get(eid) if status == "evaluated" else None)
+            for sid, eid, d, pid, status in hops
+        )
+        root_version = versions[signal.entity_id]
+        trace_id = uuid.uuid5(_TRACE_NAMESPACE, codec.encode([
+            self._fingerprint,
+            str(signal.signal_id),
+            [[eid, versions[eid]] for eid in sorted(versions)],
+        ]))
         trace = DecisionTrace(
-            trace_id=uuid.uuid4(),
+            trace_id=trace_id,
             signal_id=signal.signal_id,
             entity_id=signal.entity_id,
             rule_traces=tuple(rule_traces),
-            context_version=context_version,
-            evaluation_order=tuple(evaluation_order),
+            hops=hop_traces,
+            context_version=root_version,
+            evaluation_order=tuple(order),
         )
         return Decision(
             signal_id=signal.signal_id,
             entity_id=signal.entity_id,
-            effects=tuple(all_effects),
+            effects=tuple(effects),
             trace=trace,
-            context_version=context_version,
+            context_version=root_version,
+            context_versions=versions,
             has_errors=has_errors,
+            has_unknowns=bool(unknown),
+            unknown_rules=tuple(unknown),
         )
 
-    def _ensure_not_compiled(self) -> None:
-        if self._compiled:
-            raise EngineAlreadyCompiledError("Cannot add a rule after compile().")
+    def _candidates(self, signal: Signal, fact: Fact | None) -> list[_Info]:
+        ids = self._index.match(fact)
+        infos = [self._infos[rid] for rid in ids]
+        selected = [info for info in infos if info.in_scope(signal, fact)]
+        selected.sort(key=lambda info: info.rank)
+        return selected
 
-    def _ensure_compiled(self) -> None:
+    def _check_result(self, info: _Info, result: Any) -> Truth:
+        if not isinstance(result, EvaluationResult):
+            raise InvalidEffectError(
+                f"rule {info.rule_id!r}: evaluate() must return an EvaluationResult; "
+                f"got {type(result).__name__}"
+            )
+        truth = result.truth
+        if not isinstance(truth, Truth):
+            raise InvalidEffectError(
+                f"rule {info.rule_id!r}: EvaluationResult.truth must be a Truth; "
+                f"got {type(truth).__name__}"
+            )
+        tree = result.condition_trace
+        if tree is not None:
+            if not isinstance(tree, ConditionTrace):
+                raise InvalidEffectError(
+                    f"rule {info.rule_id!r}: condition_trace must be a ConditionTrace "
+                    f"or None; got {type(tree).__name__}"
+                )
+            if tree.truth is not truth:
+                raise InvalidEffectError(
+                    f"rule {info.rule_id!r}: the condition trace says {tree.truth.value} "
+                    f"but the result says {truth.value}"
+                )
+        if truth is not Truth.TRUE:
+            if result.effects or result.derived_signals or result.context_delta:
+                raise InvalidEffectError(
+                    f"rule {info.rule_id!r} produced effects, derived signals or a "
+                    f"context delta while its condition is {truth.value}"
+                )
+        else:
+            for effect in result.effects:
+                if not isinstance(effect, Effect):
+                    raise InvalidEffectError(
+                        f"rule {info.rule_id!r} produced a non-Effect: {type(effect).__name__}"
+                    )
+            for derived in result.derived_signals:
+                if not isinstance(derived, Signal):
+                    raise InvalidEffectError(
+                        f"rule {info.rule_id!r} derived a non-Signal: {type(derived).__name__}"
+                    )
+            if not isinstance(result.context_delta, Mapping):
+                raise InvalidEffectError(
+                    f"rule {info.rule_id!r}: context_delta must be a mapping"
+                )
+        return truth
+
+    def _check_declarations(self, info: _Info, result: EvaluationResult,
+                            before: Mapping[Any, Any], after: Mapping[Any, Any]) -> None:
+        rid = info.rule_id
+        if info.emits is not None:
+            for effect in result.effects:
+                if effect.effect_type not in info.emits:
+                    raise InvalidEffectError(
+                        f"rule {rid!r} produced an effect of type {effect.effect_type!r}, "
+                        f"outside its declaration emits={sorted(info.emits)}"
+                    )
+        if info.derives is False and result.derived_signals:
+            raise InvalidEffectError(
+                f"rule {rid!r} derived a signal, but declares derives=False"
+            )
+        if info.writes is not None:
+            outside = [k for k in _changed_keys(before, after) if k not in info.writes]
+            if outside:
+                raise InvalidEffectError(
+                    f"rule {rid!r} wrote context key(s) {outside!r}, outside its "
+                    f"declaration writes={sorted(info.writes)}"
+                )
+        for derived in result.derived_signals:
+            if derived.fact is not None:
+                schema = self._schemas.get(derived.fact.fact_type)
+                if schema is not None:
+                    schema.validate(derived.fact.payload)
+
+    def _ensure_compiled(self, what: str) -> None:
         if not self._compiled:
-            raise EngineNotCompiledError("evaluate() called before compile().")
-
-
+            raise EngineNotCompiledError(f"{what} called before compile().")

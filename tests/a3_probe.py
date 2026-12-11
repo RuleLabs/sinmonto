@@ -1,9 +1,10 @@
 """Sonde A3 : mêmes entrées -> mêmes sorties, quel que soit PYTHONHASHSEED.
-Exclut trace_id (uuid4, hors déterminisme : docs/core-spec.md, section 5)."""
-import sys, json, hashlib, uuid
+Depuis 0.2, trace_id est déterministe et fait partie de la sortie ; la sortie
+est encodée par sinmonto.codec (forme canonique)."""
+import sys, hashlib, uuid
 from decimal import Decimal
 sys.path.insert(0, ".")
-from sinmonto import DecisionEngine, Effect, Fact, Field, ManualClock, Rule, Signal
+from sinmonto import DecisionEngine, Effect, Fact, Field, ManualClock, Rule, Signal, codec
 
 _n = [1000]
 def nid():
@@ -37,22 +38,30 @@ for i in range(40):
 engine.compile()
 
 def ctree(t):
-    return [t.kind, t.description, t.result, t.actual_value, [ctree(c) for c in t.children]]
+    return [t.kind, t.description, t.truth.value, t.actual_value, t.detail,
+            [ctree(c) for c in t.children]]
 
 out = []
 for k in range(40):
     payload = {n: (11 + (k * 3 + j) % 9 if j % 2 else ("x" if (k + j) % 3 == 0 else True)) for j, n in enumerate(names)}
     d = engine.evaluate(mk_signal(mk_fact(f"user_{k % 6}", payload)))
     out.append({
-        "effects": [(e.effect_type, dict(e.payload), e.rule_id) for e in d.effects],
+        "effects": [(e.effect_type, e.payload, e.rule_id) for e in d.effects],
         "order": list(d.trace.evaluation_order),
-        "traces": [(r.rule_id, r.matched, r.hop, str(r.trigger_signal_id), str(r.duration_ms), ctree(r.condition_tree)) for r in d.trace.rule_traces],
-        "ver": d.context_version, "err": d.has_errors,
+        "traces": [(r.rule_id, r.outcome, r.hop, r.entity_id, r.trigger_signal_id,
+                    ctree(r.condition_tree)) for r in d.trace.rule_traces],
+        "hops": [(h.signal_id, h.entity_id, h.depth, h.parent_signal_id, h.status,
+                  h.context_version) for h in d.trace.hops],
+        "ver": d.context_version, "vers": d.context_versions, "err": d.has_errors,
+        "unknown": [r.rule_id for r in d.unknown_rules], "trace_id": d.trace.trace_id,
     })
 ctxs = {}
 for e in sorted({f"user_{k % 6}" for k in range(40)} | {f"user_{k % 6}_child" for k in range(40)}):
     c = engine._context_store.get_latest(e)
     if c is not None:
-        ctxs[e] = [c.version, list(c.values.items()), [str(u) for u in c.causality], str(c.timestamp)]
-blob = json.dumps([out, ctxs], default=str)        # sans sort_keys : l'ordre fait partie de la sortie
-print(hashlib.sha256(blob.encode()).hexdigest(), len(blob), "octets,", sum(len(o["effects"]) for o in out), "effets,", sum(1 for o in out for t in o["traces"] if t[2] > 0), "traces de hop>0")
+        ctxs[e] = [c.version, c.values, c.causality, c.timestamp]
+blob = codec.encode([out, ctxs])        # l'ordre des clés fait partie de la sortie
+print(hashlib.sha256(blob.encode()).hexdigest(), len(blob), "octets,",
+      sum(len(o["effects"]) for o in out), "effets,",
+      sum(1 for o in out for t in o["traces"] if t[2] > 0), "traces de hop>0,",
+      sum(len(o["unknown"]) for o in out), "inconnues")

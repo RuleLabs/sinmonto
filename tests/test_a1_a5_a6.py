@@ -1,4 +1,5 @@
-"""Tests A1, A5 et A6 du Release Gate 0.1.0."""
+"""Tests A1, A5 et A6 du Release Gate 0.1.0, mis à jour pour la logique à
+trois valeurs de 0.2."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from sinmonto._core import Effect, Fact, Signal
 from sinmonto._dsl import CompositeCondition, Field, Rule
 from sinmonto._engine import DecisionEngine
 from sinmonto._exceptions import InvalidConditionError
+from sinmonto._truth import Truth
 
 _ROOT = Path(__file__).resolve().parents[1]
 
@@ -29,10 +31,13 @@ def test_a1_not_requires_exactly_one_child() -> None:
     _assert_invalid_not(())
     _assert_invalid_not((Field("a") == 1, Field("b") == 2))
 
+    # 0.2 : un champ absent rend la comparaison inconnue, et NOT(inconnu)
+    # reste inconnu (Kleene fort) ; en 0.1 la négation valait vrai.
     condition = CompositeCondition("not", (Field("missing") == 1,))
     trace = condition.evaluate(None)
-    assert trace.result is True
+    assert trace.truth is Truth.UNKNOWN
     assert len(trace.children) == 1
+    assert trace.children[0].detail == "field 'missing' is missing"
 
 
 def _signal(payload: dict) -> Signal:
@@ -78,8 +83,8 @@ def test_a5_kind_is_normalized_and_indexed_consistently() -> None:
         lower_trees = [t.condition_tree for t in lower.trace.rule_traces]
         upper_trees = [t.condition_tree for t in upper.trace.rule_traces]
         assert lower_trees == upper_trees
-        assert lower_condition.evaluate(_signal(payload).fact).result == (
-            upper_condition.evaluate(_signal(payload).fact).result
+        assert lower_condition.evaluate(_signal(payload).fact).truth is (
+            upper_condition.evaluate(_signal(payload).fact).truth
         )
 
 
@@ -110,16 +115,17 @@ def test_a6_set_in_values_description_is_hash_seed_independent() -> None:
     assert len(set(descriptions)) == 1, descriptions
 
 
-def test_a6_opaque_reference_has_no_memory_address() -> None:
-    code = (
-        "from sinmonto import Field; "
-        "Opaque = type('Opaque', (), {}); "
-        "print((Field('value') == Opaque()).evaluate(None).description)"
-    )
-    descriptions = _descriptions_for_seeds(code)
-    assert len(set(descriptions)) == 1, descriptions
-    assert "0x" not in descriptions[0]
-    assert "Opaque" in descriptions[0]
+def test_a6_opaque_reference_is_refused() -> None:
+    # 0.2 : l'univers des valeurs est fermé ; un objet opaque n'a ni égalité
+    # ni description définies par le moteur, il est refusé à la construction.
+    Opaque = type("Opaque", (), {})
+    try:
+        Field("value") == Opaque()
+    except InvalidConditionError as exc:
+        assert "Opaque is not supported" in str(exc)
+        assert "0x" not in str(exc)
+    else:
+        raise AssertionError("une référence opaque doit être refusée")
 
 
 def test_a6_set_equality_description_is_hash_seed_independent() -> None:

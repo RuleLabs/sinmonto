@@ -37,17 +37,20 @@ class InvalidConditionError(EngineConfigurationError):
 class InvalidEffectError(EngineConfigurationError):
     """Malformed effect or action result.
 
-    Raised by Rule.evaluate() when an action returns an unrecognized type
-    (neither None, Effect, Signal, dict, nor a list/tuple of these). It is
-    raised inside evaluate(), so the engine handles it like any other rule
-    exception, according to rule_error_policy (see EngineRuntimeError and
-    RuleEvaluationError).
+    Raised during evaluate() when an action returns an unrecognized type
+    (neither None, Effect, Signal, dict, nor a list/tuple of these), or when
+    a rule produces what its declaration excludes (an effect type outside
+    ``emits``, a context key outside ``writes``, a derived signal with
+    ``derives=False``, a derived fact that violates its schema). The engine
+    handles it like any other rule exception, according to rule_error_policy
+    (see EngineRuntimeError and RuleEvaluationError).
     """
 
 
 class EngineRuntimeError(EngineError):
     """Errors during evaluate(). Rule errors follow rule_error_policy;
-    StaleContextError (raised by save()) does not."""
+    StaleContextError, ClockError and FactSchemaError do not: they always
+    reach the caller, and nothing is saved."""
 
 
 class RuleEvaluationError(EngineRuntimeError):
@@ -68,10 +71,10 @@ class MaxDerivedDepthExceededError(EngineRuntimeError):
     """A derived signal would exceed max_derived_depth (rule_error_policy="fail_loud" only).
 
     Under rule_error_policy="continue" or "fail_fast", this is never raised:
-    the derived signal is dropped, traced explicitly
-    (rule_id="__max_derived_depth__"), and Decision.has_errors becomes True,
-    the same way a failing rule is handled. Only "fail_loud" raises this
-    exception to the caller, as with RuleEvaluationError.
+    the derived signal is dropped, traced explicitly in DecisionTrace.hops
+    with the status "dropped", and Decision.has_errors becomes True, the same
+    way a failing rule is handled. Only "fail_loud" raises this exception to
+    the caller, as with RuleEvaluationError; nothing is saved then.
     """
 
     def __init__(self, signal_id: UUID, depth: int, max_depth: int) -> None:
@@ -85,11 +88,12 @@ class MaxDerivedDepthExceededError(EngineRuntimeError):
 
 
 class StaleContextError(EngineRuntimeError):
-    """save() of a FrozenContext whose version is not strictly greater than
-    the stored one: a concurrent update happened.
+    """save_all() of a FrozenContext whose version is not strictly greater
+    than the stored one: a concurrent update happened.
 
     Raised by the store, outside the rule loop: it always reaches the caller
-    of evaluate(), whatever rule_error_policy is."""
+    of evaluate(), whatever rule_error_policy is. save_all() is atomic: when
+    it raises, none of the contexts of the call is saved."""
 
     def __init__(self, entity_id: str, stored_version: int, received_version: int) -> None:
         self.entity_id = entity_id
@@ -104,11 +108,27 @@ class StaleContextError(EngineRuntimeError):
 class ClockError(EngineRuntimeError):
     """Invalid or non-monotonic injected time.
 
-    Raised by evaluate() before a context is saved: Clock.now() must return a
-    finite Decimal that does not go back in time compared with the entity's
-    last saved context. Nothing is saved for the rejected hop. Like
-    StaleContextError, it reaches the caller whatever rule_error_policy is.
+    Raised by evaluate(): Clock.now() must return a finite Decimal that does
+    not go back in time compared with the entity's last known context. The
+    cascade is not saved at all. Like StaleContextError, it reaches the caller
+    whatever rule_error_policy is.
     """
+
+
+class FactSchemaError(EngineRuntimeError):
+    """A fact does not follow the FactSchema declared for its fact_type.
+
+    Raised by evaluate() for the root fact, before any rule runs: nothing is
+    evaluated or saved, whatever rule_error_policy is. A derived fact that
+    violates its schema is an error of the rule that produced it.
+    """
+
+    def __init__(self, fact_type: str, field: str | None, problem: str) -> None:
+        self.fact_type = fact_type
+        self.field = field
+        self.problem = problem
+        where = f"field {field!r} of " if field is not None else ""
+        super().__init__(f"{where}fact type {fact_type!r}: {problem}")
 
 
 class BackendError(EngineError):

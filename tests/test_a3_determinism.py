@@ -1,4 +1,10 @@
-"""A3 : fingerprint versionné, rejoué dans des processus isolés."""
+"""A3 : fingerprint versionné, rejoué dans des processus isolés.
+
+Référence 0.2 : la logique à trois valeurs change les décisions de la sonde
+(455 effets au lieu de 563 en 0.1 : une comparaison d'ordre entre un texte
+et un nombre est désormais inconnue au lieu de fausse, et NOT(inconnu)
+reste inconnu au lieu de vrai) ; trace_id, déterministe, fait partie de la
+sortie."""
 
 import os
 import subprocess
@@ -9,8 +15,8 @@ from pathlib import Path
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _PROBE = Path(__file__).with_name("a3_probe.py")
 _EXPECTED = (
-    "4f8f64155a8681bb12f57052832cbacacefa67c71b103280e54b37f6ae497433 "
-    "681494 octets, 563 effets, 2160 traces de hop>0"
+    "a5276fcdb3e14ac3cbbb08c1bdd620b36067db0decf450105a33eba03fcd7f00 "
+    "1590031 octets, 455 effets, 2160 traces de hop>0, 2960 inconnues"
 )
 
 

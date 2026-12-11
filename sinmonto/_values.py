@@ -224,11 +224,16 @@ def _freeze(v: Any, where: str, path: set[int], depth: int, hashed: bool) -> Any
         if hashed and t is not _FrozenSet:
             raise TypeError(f"{where}: unhashable {_kind(t)} used as a set element or a key")
         return v
-    is_map = isinstance(v, Mapping)
-    is_list = not is_map and isinstance(v, list)
-    is_tuple = not is_map and isinstance(v, tuple)
-    is_set = not is_map and isinstance(v, set)
-    is_fset = not is_map and isinstance(v, frozenset)
+    if t is dict:  # types exacts les plus courants : sans test d'ABC
+        is_map, is_list, is_tuple, is_set, is_fset = True, False, False, False, False
+    elif t is list:
+        is_map, is_list, is_tuple, is_set, is_fset = False, True, False, False, False
+    else:
+        is_map = isinstance(v, Mapping)
+        is_list = not is_map and isinstance(v, list)
+        is_tuple = not is_map and isinstance(v, tuple)
+        is_set = not is_map and isinstance(v, set)
+        is_fset = not is_map and isinstance(v, frozenset)
     if not (is_map or is_list or is_tuple or is_set or is_fset):
         raise TypeError(
             f"{where}: {t.__module__}.{t.__qualname__} is not supported; "
@@ -336,8 +341,16 @@ def typed_key(value: Any) -> Any:
     return (sort, value)
 
 
+# Types exacts dont l'égalité du moteur est l'égalité native entre deux
+# valeurs du même type (jamais NaN) : chemin rapide d'eq3.
+_NATIVE_EQ = frozenset({type(None), bool, int, str, bytes, UUID, date, datetime})
+
+
 def eq3(a: Any, b: Any) -> Truth:
     """Égalité du moteur entre deux valeurs gelées (note §2.2)."""
+    t = type(a)
+    if t is type(b) and t in _NATIVE_EQ:
+        return Truth.TRUE if a == b else Truth.FALSE
     if is_nan(a) or is_nan(b):
         return Truth.UNKNOWN
     sa, sb = sort_of(a), sort_of(b)
@@ -380,6 +393,9 @@ def eq3(a: Any, b: Any) -> Truth:
 def order3(a: Any, b: Any) -> int | None:
     """Comparaison d'ordre du moteur : -1, 0, 1, ou None si l'ordre n'est pas
     défini (sortes différentes, sorte non ordonnable, NaN)."""
+    t = type(a)
+    if t is type(b) and (t is int or t is str):  # chemin rapide, même résultat
+        return (a > b) - (a < b)
     if is_nan(a) or is_nan(b):
         return None
     sa, sb = sort_of(a), sort_of(b)

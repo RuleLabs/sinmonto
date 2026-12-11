@@ -190,33 +190,53 @@ def test_trichotomy_for_order_comparisons(name, reference, payload) -> None:
     assert _ORDER  # les quatre relations sont couvertes
 
 
-def _brute(rules, fact):
-    """Moteur de référence : évalue toutes les règles, sans index."""
+def _brute(rules, fact, signal_type):
+    """Moteur de référence : évalue toutes les règles de la portée, sans index."""
+    def in_scope(r):
+        if r.on is not None and (fact is None or fact.fact_type not in r.on):
+            return False
+        return r.on_signal is None or signal_type in r.on_signal
+    scoped = [r for r in rules if in_scope(r)]
     truths = {r.rule_id: (T if r.condition is None else r.condition.evaluate(fact).truth)
-              for r in rules}
-    order = [r.rule_id for r in sorted(rules, key=lambda r: (-r.priority, rules.index(r)))]
+              for r in scoped}
+    order = [r.rule_id for r in sorted(scoped, key=lambda r: (-r.priority, rules.index(r)))]
     return ([rid for rid in order if truths[rid] is T],
-            [rid for rid in order if truths[rid] is U])
+            [rid for rid in order if truths[rid] is U],
+            {r.rule_id for r in scoped})
 
 
-@given(st.lists(st.tuples(st.one_of(st.none(), conditions), st.integers(-2, 2)),
-                min_size=1, max_size=6), payloads)
-def test_alpha_index_is_exact(specs, payload) -> None:
-    rules = [Rule(f"r{i}", priority=p, condition=c,
+_ON = st.sampled_from([None, ("t",), ("u",), ("t", "u")])
+_ON_SIGNAL = st.sampled_from([None, ("s",), ("x",), ("s", "x")])
+
+
+@given(st.lists(st.tuples(st.one_of(st.none(), conditions), st.integers(-2, 2), _ON, _ON_SIGNAL),
+                min_size=1, max_size=6),
+       payloads, st.sampled_from(["t", "u", None]), st.sampled_from(["s", "x"]))
+def test_alpha_index_is_exact(specs, payload, fact_type, signal_type) -> None:
+    """Les candidates d'un fait sont exactement les règles de sa portée qui
+    peuvent valoir TRUE ou UNKNOWN, plus des règles qui valent FALSE ; avec
+    on= et on_signal= (index par type de fait) et pour un signal sans fait."""
+    rules = [Rule(f"r{i}", priority=p, condition=c, on=on, on_signal=on_signal,
                   action=lambda ctx, fact, i=i: Effect("hit", {"i": i}, f"r{i}"))
-             for i, (c, p) in enumerate(specs)]
+             for i, (c, p, on, on_signal) in enumerate(specs)]
     engine = DecisionEngine()
     for r in rules:
         engine.add_rule(r)
     engine.compile()
-    fact = Fact(uuid.uuid4(), "e", "t", payload, Decimal(0))
-    decision = engine.evaluate(Signal(uuid.uuid4(), fact, "t", Decimal(0)))
-    fired, unknown = _brute(rules, fact)
+    if fact_type is None:  # signal de minuterie : aucun fait
+        fact = None
+        signal = Signal(uuid.uuid4(), None, signal_type, Decimal(0), entity_id="e")
+    else:
+        fact = Fact(uuid.uuid4(), "e", fact_type, payload, Decimal(0))
+        signal = Signal(uuid.uuid4(), fact, signal_type, Decimal(0))
+    decision = engine.evaluate(signal)
+    fired, unknown, scoped = _brute(rules, fact, signal_type)
     assert [e.rule_id for e in decision.effects] == fired
     assert [t.rule_id for t in decision.unknown_rules] == unknown
     assert decision.has_unknowns is bool(unknown)
-    # toute règle non candidate vaut F sur ce fait
+    # hors portée : jamais candidate ; dans la portée et non candidate : F
     candidates = set(decision.trace.evaluation_order)
+    assert candidates <= scoped
     for r in rules:
-        if r.rule_id not in candidates:
+        if r.rule_id in scoped and r.rule_id not in candidates:
             assert r.condition is not None and r.condition.evaluate(fact).truth is F

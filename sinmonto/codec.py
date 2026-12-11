@@ -82,8 +82,9 @@ def decode(text: str) -> Any:
     return value
 
 
-def _dumps(data: Any) -> str:
-    return json.dumps(data, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+# Same output as json.dumps(data, ensure_ascii=True, separators=(",", ":"),
+# allow_nan=False), without building an encoder at each call.
+_dumps = json.JSONEncoder(ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode
 
 
 def _enc(v: Any) -> Any:
@@ -108,7 +109,7 @@ def _enc(v: Any) -> Any:
         return {"t": "datetime", "v": v.isoformat(timespec="microseconds")}
     if t is _FrozenMap:
         return {"t": "dict", "v": [[_enc(k), _enc(x)] for k, x in v.items()]}
-    if t is _FrozenList:
+    if t is _FrozenList or t is list:  # list : structures internes du moteur
         return [_enc(x) for x in v]
     if t is tuple:
         return {"t": "tuple", "v": [_enc(x) for x in v]}
@@ -188,5 +189,10 @@ def _as_str(v: Any) -> str:
 
 # Pour les autres modules du cœur : encodage d'une valeur déjà gelée.
 def _encode_frozen(value: Any) -> str:
+    """Texte de format 1 d'une valeur déjà gelée, ou d'une structure de
+    listes ordinaires construite par le moteur à partir de valeurs gelées,
+    sans nouvelle validation ni borne de profondeur (la description d'un
+    moteur peut dépasser les 100 niveaux que decode() accepte ; elle n'est
+    jamais relue). Même texte qu'encode() pour une valeur de l'univers."""
     return _dumps(_enc(value))
 

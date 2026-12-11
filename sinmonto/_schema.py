@@ -14,7 +14,8 @@ import itertools
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Iterable, Mapping
+from collections.abc import Iterable, Mapping
+from typing import Any
 
 from ._exceptions import EngineConfigurationError, FactSchemaError, InvalidConditionError
 from ._truth import Truth

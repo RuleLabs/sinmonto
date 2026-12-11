@@ -36,11 +36,25 @@ from sinmonto import (  # noqa: E402
     Signal,
 )
 
+try:  # 0.2 and later: public configuration object.
+    from sinmonto import EngineConfig  # noqa: E402
+except ImportError:  # 0.1.x, measured for the comparison: internal dictionary.
+    EngineConfig = None
+
 D0 = Decimal('0')
 
 
 def uid(i: int) -> uuid.UUID:
     return uuid.UUID(int=i + 1)
+
+
+def new_engine(**config: object) -> DecisionEngine:
+    """Engine with the given configuration, on 0.2 and on 0.1.x alike."""
+    if EngineConfig is not None:
+        return DecisionEngine(config=EngineConfig(**config))
+    engine = DecisionEngine()
+    engine._config.update(config)
+    return engine
 
 
 def make_signal(i: int = 0, *, entity: str = 'bench', payload: dict | None = None, fact_type: str = 'transaction') -> Signal:
@@ -80,11 +94,23 @@ def bench_loop(fn: Callable[[int], object], *, warmup: int, n: int) -> dict:
     return st
 
 
+def selective_condition(field: str):
+    """A condition that concerns only the facts that carry `field`.
+
+    0.2: a comparison on an absent field is UNKNOWN, so the rule is a
+    candidate and its outcome is reported; "only when present" is written
+    with exists(). 0.1.x: an absent field was a non-match, and exists() did
+    not exist.
+    """
+    if EngineConfig is not None:
+        return Field(field).exists() & (Field(field) >= 0)
+    return Field(field) >= 0
+
+
 def engine_rules(n: int, *, indexed: bool = False, action: str = 'none') -> DecisionEngine:
     e = DecisionEngine()
     for i in range(n):
-        field = f'f{i}' if indexed else 'amount'
-        cond = Field(field) >= 0
+        cond = selective_condition(f'f{i}') if indexed else Field('amount') >= 0
         if action == 'effect':
             act = (lambda rid: lambda ctx, fact: Effect('ok', {'r': rid}, rid))(f'r{i}')
         elif action == 'context':
@@ -110,6 +136,32 @@ def run_eval_suite() -> list[dict]:
     return out
 
 
+def run_scope_suite() -> list[dict]:
+    """0.2 only: rules scoped with on= (one fact type each), and rules on
+    fields absent from the fact without exists() (UNKNOWN candidates)."""
+    if EngineConfig is None:
+        return []
+    out = []
+    for n_rules in [1, 10, 50, 100, 500, 1000]:
+        e = DecisionEngine()
+        for i in range(n_rules):
+            e.add_rule(Rule(f'r{i}', priority=n_rules-i, condition=Field('amount') >= 0,
+                            on=f'type{i}'))
+        e.compile()
+        s = make_signal(42, fact_type='type0')
+        out.append({'suite':'eval_scoped','rules':n_rules,
+                    **bench_loop(lambda i: e.evaluate(s), warmup=20, n=max(100, 50000//n_rules))})
+        e2 = DecisionEngine()
+        for i in range(n_rules):
+            e2.add_rule(Rule(f'r{i}', priority=n_rules-i, condition=Field(f'f{i}') >= 0))
+        e2.compile()
+        s2 = make_signal(42, payload={'f0': 1})
+        out.append({'suite':'eval_absent_fields','rules':n_rules,
+                    'unknown_rules':len(e2.evaluate(s2).unknown_rules),
+                    **bench_loop(lambda i: e2.evaluate(s2), warmup=20, n=max(100, 50000//n_rules))})
+    return out
+
+
 def run_action_suite() -> list[dict]:
     out = []
     for action in ['none', 'effect', 'context']:
@@ -121,8 +173,7 @@ def run_action_suite() -> list[dict]:
 
 
 def make_cascade_engine(target_depth: int, *, branch: int = 1) -> DecisionEngine:
-    e = DecisionEngine()
-    e._config['max_derived_depth'] = max(target_depth + 2, 3)
+    e = new_engine(max_derived_depth=max(target_depth + 2, 3))
     def act(ctx, fact):
         stage = int(fact.payload.get('stage', 0))
         if stage >= target_depth:
@@ -173,8 +224,7 @@ def run_branch_suite() -> list[dict]:
 def run_error_suite() -> list[dict]:
     out = []
     for policy in ['continue', 'fail_fast', 'fail_loud']:
-        e = DecisionEngine()
-        e._config['rule_error_policy'] = policy
+        e = new_engine(rule_error_policy=policy)
         def crash(ctx, fact):
             raise ValueError('bench')
         e.add_rule(Rule('crash', condition=None, action=crash))
@@ -275,7 +325,7 @@ def main():
         env['git_status']=subprocess.check_output(['git','status','--short'],cwd=ROOT,text=True).strip().splitlines()
     except Exception: pass
     results=[]
-    for fn in [run_compile_suite, run_eval_suite, run_action_suite, run_cascade_suite,
+    for fn in [run_compile_suite, run_eval_suite, run_scope_suite, run_action_suite, run_cascade_suite,
                run_branch_suite, run_error_suite, run_factstore_query_suite, run_handcoded_baseline,
                run_memory_suite]:
         results.extend(fn())

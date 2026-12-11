@@ -217,3 +217,48 @@ def test_rule_fields_are_validated() -> None:
     r = Rule("r", priority=-(2**63), on="order", emits=[], writes=("a", "a"))
     assert r.on == frozenset({"order"}) and r.emits == frozenset()
     assert r.writes == frozenset({"a"})
+
+
+def test_condition_depth_is_bounded_and_deep_references_compile() -> None:
+    """Une condition imbriquée sur plus de 100 niveaux est refusée à la
+    construction (InvalidConditionError) ; jusqu'à 100 niveaux, et avec une
+    référence elle-même profonde de 99 conteneurs, compile() et evaluate()
+    fonctionnent. Avant la borne, compile() levait une ValueError brute dès
+    une cinquantaine de niveaux (encodage de l'empreinte), puis
+    RecursionError vers un millier."""
+    import copy
+    import pickle
+
+    from sinmonto import DecisionEngine, Signal
+
+    cond = Field("a") == 1  # profondeur 1
+    for i in range(99):  # NOT, AND et OR alternés : rien n'est mis à plat
+        cond = ~cond if i % 3 == 0 else (cond & (Field("b") == 2) if i % 3 == 1
+                                         else cond | (Field("b") == 2))
+    _raises(InvalidConditionError, lambda: ~cond)
+    _raises(InvalidConditionError, lambda: CompositeCondition("and", (cond, ~cond)))
+    # une copie (sans le cache de profondeur) est mesurée de nouveau
+    for clone in (copy.deepcopy(cond), pickle.loads(pickle.dumps(cond))):
+        assert clone == cond
+        _raises(InvalidConditionError, lambda: ~clone)
+    # mettre à plat ne compte pas : un AND de 1000 feuilles a la profondeur 2
+    wide = Field("x0") == 0
+    for i in range(1, 1000):
+        wide = wide & (Field(f"x{i}") == i)
+    assert len(wide.children) == 1000
+
+    deep_ref: list = [0]
+    for _ in range(98):
+        deep_ref = [deep_ref]  # 99 conteneurs imbriqués
+    engine = DecisionEngine()
+    engine.add_rule(Rule("deep", condition=cond))
+    engine.add_rule(Rule("wide", condition=wide))
+    engine.add_rule(Rule("ref", condition=Field("v") == deep_ref))
+    engine.compile()
+    assert len(engine.fingerprint) == 64
+    fact = Fact(uuid.uuid4(), "e", "t", {"a": 1, "b": 2, "v": deep_ref}, Decimal(0))
+    decision = engine.evaluate(Signal(uuid.uuid4(), fact, "t", Decimal(0)))
+    outcomes = {t.rule_id: t.outcome for t in decision.trace.rule_traces}
+    assert outcomes["ref"] == "matched" and outcomes["deep"] in ("matched", "not_matched")
+    assert outcomes["wide"] == "unknown"  # x0..x999 absents du fait
+    assert not decision.has_errors

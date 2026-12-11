@@ -45,6 +45,7 @@ _ORDER = {
     "ge": lambda c: c >= 0,
 }
 _INT64 = 2**63
+_MISSING = object()  # absence d'un champ (None est une valeur de l'univers)
 
 
 def _field_name(name: Any) -> str:
@@ -212,12 +213,12 @@ class FieldCondition(_DescriptionSlot):
         desc = self.description
         name = self.field_name
         op = self.operator
-        if fact is None or name not in fact.payload:
+        value = _MISSING if fact is None else fact.payload.get(name, _MISSING)
+        if value is _MISSING:
             if op == "exists":
                 return ConditionTrace("field", desc, Truth.FALSE)
             return ConditionTrace("field", desc, Truth.UNKNOWN,
                                   detail=f"field {name!r} is missing")
-        value = fact.payload[name]
         if op == "exists":
             truth = Truth.TRUE
         elif op == "eq":
@@ -241,15 +242,42 @@ class FieldCondition(_DescriptionSlot):
 
 _KINDS = frozenset({"and", "or", "not"})
 
+# Profondeur maximale d'une condition : une FieldCondition compte 1, une
+# composition 1 + la profondeur de son enfant le plus profond. Bornée comme
+# les valeurs : compilation, évaluation, analyse et trace restent loin de la
+# limite de récursion de Python.
+MAX_CONDITION_DEPTH = 100
+
+
+class _DepthSlot:
+    """Slot de cache de la profondeur, hors des champs dataclass (comme
+    _DescriptionSlot) : une copie ou un pickle la recalcule à la demande."""
+
+    __slots__ = ("_depth",)
+
+
+def _condition_depth(condition: Any) -> int:
+    if isinstance(condition, FieldCondition):
+        return 1
+    try:
+        return condition._depth
+    except AttributeError:
+        pass
+    depth = 1 + max((_condition_depth(c) for c in condition.children), default=0)
+    object.__setattr__(condition, "_depth", depth)
+    return depth
+
 
 @dataclass(frozen=True, slots=True)
-class CompositeCondition:
+class CompositeCondition(_DepthSlot):
     """Combination of conditions: "and", "or" (n-ary) or "not" (one child).
 
     Nested AND inside AND, and OR inside OR, are flattened at construction:
     ``a & b & c`` and ``a & (b & c)`` give the same AND with three children.
     AND stops at the first FALSE child and OR at the first TRUE child;
     UNKNOWN does not stop them. An empty AND is TRUE, an empty OR is FALSE.
+    A condition is at most 100 levels deep (a field condition counts as one
+    level); a deeper one raises InvalidConditionError.
     """
 
     kind: str
@@ -283,8 +311,15 @@ class CompositeCondition:
             raise InvalidConditionError(
                 f"NOT requires exactly one child; got {len(flat)}"
             )
+        depth = 1 + max((_condition_depth(c) for c in flat), default=0)
+        if depth > MAX_CONDITION_DEPTH:
+            raise InvalidConditionError(
+                f"condition too deep: at most {MAX_CONDITION_DEPTH} levels of "
+                "nested conditions (a field condition counts as one level)"
+            )
         object.__setattr__(self, "kind", kind)
         object.__setattr__(self, "children", tuple(flat))
+        object.__setattr__(self, "_depth", depth)
 
     def __and__(self, other: Any) -> "CompositeCondition":
         return CompositeCondition("and", (self, other))

@@ -16,7 +16,8 @@ from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal
 from types import MappingProxyType
-from typing import Any, Iterable, Mapping
+from collections.abc import Iterable, Mapping
+from typing import Any
 
 from . import codec
 from ._context import (
@@ -118,7 +119,7 @@ class _Info:
     """Ce que le moteur retient d'une règle enregistrée."""
 
     __slots__ = ("rule", "rule_id", "condition", "on", "on_signal", "emits",
-                 "writes", "derives", "rank", "leaves")
+                 "writes", "derives", "checked", "rank", "leaves")
 
     def __init__(self, rule: Any, index: int) -> None:
         rule_id = getattr(rule, "rule_id", None)
@@ -153,6 +154,8 @@ class _Info:
                 f"derives of rule {rule_id!r} must be True, False or None"
             )
         self.derives = derives
+        self.checked = (self.emits is not None or self.writes is not None
+                        or derives is not None)
         self.rank = (-priority, index)
         self.leaves = list(leaves(condition))
 
@@ -256,6 +259,9 @@ class DecisionEngine:
         self._rules: dict[str, Any] = {}
         self._compiled = False
         self._index = AlphaIndex()
+        self._scoped: dict[str, AlphaIndex] = {}
+        self._ordered: list[_Info] = []
+        self._position: dict[str, int] = {}
         self._analysis: dict[str, frozenset[Truth]] = {}
         self._fingerprint = ""
         self._lock = threading.RLock()
@@ -303,7 +309,11 @@ class DecisionEngine:
                     "compile() has already been called on this engine."
                 )
             analysis: dict[str, frozenset[Truth]] = {}
+            # Rules without `on` in one index; a rule with `on` in the index
+            # of each of its fact types, so that the candidates of a fact are
+            # looked up among the rules of its scope only.
             index = AlphaIndex()
+            scoped: dict[str, AlphaIndex] = {}
             for info in self._infos.values():
                 covered = self._covering_schemas(info)
                 if covered is not None:
@@ -311,7 +321,13 @@ class DecisionEngine:
                 states = {leaf.field_name: field_states(leaf.field_name, covered)
                           for leaf in info.leaves}
                 analysis[info.rule_id] = condition_truths(info.condition, info.leaves, states)
-                index.index_rule(info.rule_id, info.condition)
+                if info.on is None:
+                    index.index_rule(info.rule_id, info.condition)
+                else:
+                    for fact_type in sorted(info.on):
+                        scoped.setdefault(fact_type, AlphaIndex()).index_rule(
+                            info.rule_id, info.condition)
+            ordered = sorted(self._infos.values(), key=lambda info: info.rank)
             description = [
                 "sinmonto-engine", 1,
                 [self._config.rule_error_policy, self._config.max_derived_depth],
@@ -319,10 +335,13 @@ class DecisionEngine:
                 [info.describe() for info in self._infos.values()],
             ]
             self._fingerprint = hashlib.sha256(
-                codec.encode(description).encode("ascii")
+                codec._encode_frozen(description).encode("ascii")
             ).hexdigest()
             self._analysis = analysis
             self._index = index
+            self._scoped = scoped
+            self._ordered = ordered
+            self._position = {info.rule_id: i for i, info in enumerate(ordered)}
             self._compiled = True
 
     def analysis(self) -> Mapping[str, frozenset[Truth]]:
@@ -387,17 +406,22 @@ class DecisionEngine:
                 working[entity_id] = entry
             ctx = EvaluationContext(entity_id, entry.base_version, thaw(entry.values))
             snapshot = entry.values
+            where = f"context of entity {entity_id!r}"
 
             for info in self._candidates(sig, fact):
                 order.append(info.rule_id)
                 try:
                     result = info.rule.evaluate(ctx, fact)
-                    truth = self._check_result(info, result)
+                    # A built-in Rule builds a valid result by construction;
+                    # any other Evaluable is checked.
+                    truth = (result.truth if type(info.rule) is Rule
+                             else self._check_result(info, result))
                     if truth is Truth.TRUE:
                         for key, value in result.context_delta.items():
                             ctx.set(key, value)
-                        after = freeze(ctx._values, f"context of entity {entity_id!r}")
-                        self._check_declarations(info, result, snapshot, after)
+                        after = freeze(ctx._values, where)
+                        if info.checked or result.derived_signals:
+                            self._check_declarations(info, result, snapshot, after)
                         snapshot = after
                     elif type(info.rule) is not Rule:
                         ctx._values = thaw(snapshot)
@@ -474,7 +498,7 @@ class DecisionEngine:
             for sid, eid, d, pid, status in hops
         )
         root_version = versions[signal.entity_id]
-        trace_id = uuid.uuid5(_TRACE_NAMESPACE, codec.encode([
+        trace_id = uuid.uuid5(_TRACE_NAMESPACE, codec._encode_frozen([
             self._fingerprint,
             str(signal.signal_id),
             [[eid, versions[eid]] for eid in sorted(versions)],
@@ -501,11 +525,16 @@ class DecisionEngine:
         )
 
     def _candidates(self, signal: Signal, fact: Fact | None) -> list[_Info]:
+        """The candidate rules of the scope, by priority then registration."""
         ids = self._index.match(fact)
-        infos = [self._infos[rid] for rid in ids]
-        selected = [info for info in infos if info.in_scope(signal, fact)]
-        selected.sort(key=lambda info: info.rank)
-        return selected
+        if fact is not None:
+            scoped = self._scoped.get(fact.fact_type)
+            if scoped is not None:
+                ids |= scoped.match(fact)
+        ordered = self._ordered
+        position = self._position
+        return [info for info in map(ordered.__getitem__, sorted(map(position.__getitem__, ids)))
+                if info.in_scope(signal, fact)]
 
     def _check_result(self, info: _Info, result: Any) -> Truth:
         if not isinstance(result, EvaluationResult):

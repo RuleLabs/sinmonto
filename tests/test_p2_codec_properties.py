@@ -107,3 +107,19 @@ def test_decode_is_total_on_arbitrary_json(data) -> None:
     except codec.CodecError:
         return
     assert codec.encode(value) == text
+
+
+@given(values)
+def test_encoding_does_not_depend_on_the_decimal_context_of_the_thread(value) -> None:
+    # str(Decimal) suit getcontext().capitals : l'encodage passe par un
+    # contexte fixe (trouvé pendant la 0.2).
+    import decimal
+
+    text = codec.encode(value)
+    with decimal.localcontext() as ctx:
+        ctx.capitals = 0
+        ctx.prec = 1
+        ctx.rounding = decimal.ROUND_FLOOR
+        ctx.clear_traps()
+        assert codec.encode(value) == text
+        assert codec.encode(codec.decode(text)) == text

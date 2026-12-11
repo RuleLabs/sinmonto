@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import Context, Decimal
 from typing import Any
 from uuid import UUID
 
@@ -93,6 +93,18 @@ class _FrozenSet(frozenset):
 
 
 EMPTY_MAP = _FrozenMap()
+
+# str(Decimal) suit getcontext().capitals du thread (« 1e+3 » au lieu de
+# « 1E+3 » si capitals vaut 0) : le texte d'un Decimal passe toujours par ce
+# contexte fixe, jamais modifié, pour que l'encodage canonique, l'empreinte,
+# le trace_id et les descriptions ne dépendent pas du thread.
+_TEXT_CONTEXT = Context(capitals=1)
+
+
+def decimal_text(value: Decimal) -> str:
+    """Texte d'un Decimal en notation scientifique (forme de str()),
+    indépendant du contexte decimal du thread."""
+    return _TEXT_CONTEXT.to_sci_string(value)
 
 _LEAF_SORTS: dict[type, str] = {
     type(None): "null",
@@ -432,4 +444,6 @@ def stable_repr(value: Any) -> str:
         if t is frozenset:
             return "frozenset({" + body + "})"
         return "{" + body + "}" if value else "set()"
+    if t is Decimal:
+        return f"Decimal('{decimal_text(value)}')"
     return repr(value)

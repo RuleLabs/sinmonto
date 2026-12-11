@@ -69,7 +69,8 @@ The encoding is canonical: every value has exactly one encoding.
   `e`, a sign and at least two exponent digits (`1e+16`, `1e-05`,
   `1.5e+300`).
 - **Decimals**: the "to-scientific-string" conversion of the General Decimal
-  Arithmetic specification (Python `str(Decimal)`): the exact coefficient,
+  Arithmetic specification, exponent letter in upper case (Python
+  `str(Decimal)` under the default decimal context): the exact coefficient,
   sign and exponent are kept (`1.20`, `-0`, `1E+400`, `0E-7`); special values
   are `NaN`, `-NaN`, `sNaN`, `Infinity`, `-Infinity`, with any diagnostic
   digits of a NaN kept (`NaN123`).

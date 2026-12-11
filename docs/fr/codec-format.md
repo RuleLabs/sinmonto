@@ -72,7 +72,8 @@ L'encodage est canonique : chaque valeur a exactement un encodage.
   `e`, un signe et au moins deux chiffres d'exposant (`1e+16`, `1e-05`,
   `1.5e+300`).
 - **Décimaux** : la conversion « to-scientific-string » de la spécification
-  General Decimal Arithmetic (`str(Decimal)` en Python) : coefficient, signe
+  General Decimal Arithmetic, lettre d'exposant en majuscule (`str(Decimal)`
+  en Python sous le contexte decimal par défaut) : coefficient, signe
   et exposant exacts conservés (`1.20`, `-0`, `1E+400`, `0E-7`) ; valeurs
   spéciales `NaN`, `-NaN`, `sNaN`, `Infinity`, `-Infinity`, avec les
   éventuels chiffres de diagnostic d'un NaN (`NaN123`).

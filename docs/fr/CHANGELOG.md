@@ -127,6 +127,13 @@ Trouvés pendant la construction de la 0.2, avec des tests de non-régression
   l'entité restait bloquée (la 0.1.0 a le même défaut). À ces places, un
   ensemble est désormais gelé en `frozenset`, le seul ensemble hachable,
   comme le format du codec l'exigeait déjà.
+- `str(Decimal)` suit le contexte decimal du thread : avec `capitals = 0`, un
+  décimal en notation exponentielle s'écrivait `1e+3` au lieu de `1E+3`.
+  L'encodage canonique, l'empreinte du moteur, le `trace_id` et les
+  descriptions de trace changeaient alors pour des entrées identiques, et
+  `codec.decode()` refusait un texte canonique valide. Les décimaux sont
+  désormais écrits à travers un contexte fixe
+  (`tests/test_a3_determinism.py`).
 
 ### Retiré
 - `EvaluationContext.commit()`, `RuleTrace.duration_ms` et l'encodeur

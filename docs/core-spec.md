@@ -380,7 +380,9 @@ condition and declaration. This text is only hashed, never decoded, so it is
 not limited to the 100 levels that `decode()` accepts. Rule actions are code and are identified by their `rule_id`.
 With identical inputs, the same registration order and a controlled clock,
 decisions, effects, orders, contexts, traces and `trace_id` are identical,
-whatever `PYTHONHASHSEED`: a reference probe is replayed in separate
+whatever `PYTHONHASHSEED` and the decimal context of the thread (its
+precision, rounding, traps or exponent letter case change nothing): a
+reference probe is replayed in separate
 processes with several hash seeds and compared with a fixed fingerprint, on
 Linux, macOS and Windows, CPython 3.11 to 3.14.
 

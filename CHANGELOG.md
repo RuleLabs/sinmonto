@@ -117,6 +117,12 @@ Found while building 0.2, with regression tests (`tests/test_dsl.py`,
   `codec.decode()` refused its encoding: the entity stayed blocked (0.1.0
   has the same defect). In those positions a set is now frozen as a
   `frozenset`, the only hashable set, as the codec format already required.
+- `str(Decimal)` follows the decimal context of the thread: with
+  `capitals = 0`, a decimal in exponent notation was written `1e+3` instead
+  of `1E+3`. The canonical encoding, the engine fingerprint, `trace_id` and
+  the trace descriptions then changed for identical inputs, and
+  `codec.decode()` refused a valid canonical text. Decimals are now written
+  through a fixed context (`tests/test_a3_determinism.py`).
 
 ### Removed
 - `EvaluationContext.commit()`, `RuleTrace.duration_ms` and the internal

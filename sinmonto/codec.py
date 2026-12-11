@@ -33,6 +33,7 @@ from ._values import (
     _FrozenList,
     _FrozenMap,
     _FrozenSet,
+    decimal_text,
     freeze,
 )
 
@@ -98,7 +99,7 @@ def _enc(v: Any) -> Any:
             return {"t": "float", "v": "nan"}
         return {"t": "float", "v": "inf" if v > 0 else "-inf"}
     if t is Decimal:
-        return {"t": "decimal", "v": str(v)}
+        return {"t": "decimal", "v": decimal_text(v)}
     if t is UUID:
         return {"t": "uuid", "v": str(v)}
     if t is bytes:

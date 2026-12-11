@@ -403,8 +403,10 @@ déclaration. Ce texte est seulement haché, jamais décodé : il n'est pas
 limité aux 100 niveaux qu'accepte `decode()`. Les actions des règles sont du code,
 identifié par leur `rule_id`. Avec des entrées identiques, le même ordre
 d'enregistrement et une horloge maîtrisée, décisions, effets, ordres,
-contextes, traces et `trace_id` sont identiques, quel que soit
-`PYTHONHASHSEED` : une sonde de référence est rejouée dans des processus
+contextes, traces et `trace_id` sont identiques, quels que soient
+`PYTHONHASHSEED` et le contexte decimal du thread (sa précision, son
+arrondi, ses traps ou la casse de la lettre d'exposant n'y changent rien) :
+une sonde de référence est rejouée dans des processus
 séparés avec plusieurs graines de hachage et comparée à une empreinte fixe,
 sous Linux, macOS et Windows, CPython 3.11 à 3.14.
 

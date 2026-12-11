@@ -22,18 +22,24 @@ rules.
 ## Why
 
 - **Zero runtime dependencies:** no runtime dependency tree to review.
-- **Native explainability:** a decision includes a trace tree rather than a
-  log added after the fact.
+- **Native explainability:** a decision includes a trace tree, with the
+  values observed, rather than a log added after the fact.
+- **Honest logic:** a question without an answer (a missing field, a NaN,
+  values that cannot be compared) is `UNKNOWN`, never silently false. A rule
+  fires only when its condition is `TRUE`, and the decision says when a rule
+  could not be decided.
 - **Effects as data:** rules describe `Effect` values; they do not perform
   network calls or database writes. An application-owned executor applies
   effects.
-- **Context per entity:** the context store carries an entity's state from
-  one evaluation to the next. The default stores are in-memory and are not
-  durable.
+- **Context per entity, saved atomically:** the context store carries an
+  entity's state from one evaluation to the next; an evaluation saves one new
+  version per entity it touched, all at once or not at all. The default
+  stores are in-memory and are not durable.
 - **Deterministic evaluation:** with the same inputs and rule-registration
-  order, rule matches, effects, evaluation order and context state are
-  deterministic. `DecisionTrace.trace_id` is a newly generated UUID and is
-  excluded from this guarantee.
+  order, matches, effects, evaluation order, contexts, traces and
+  `trace_id` are identical, whatever the hash seed or the platform.
+- **Exact values:** a closed set of value types, compared exactly, with a
+  canonical text encoding (`sinmonto.codec`).
 
 ## Installation
 
@@ -64,7 +70,9 @@ engine = DecisionEngine()
 @rule(
     name="approve_destructive_commands",
     priority=100,
+    on="tool_call",
     condition=(Field("tool") == "shell") & (Field("risk") == "destructive"),
+    emits=["REQUIRE_APPROVAL"],
     engine=engine,
 )
 def require_approval(ctx, fact):
@@ -76,63 +84,69 @@ def require_approval(ctx, fact):
 
 engine.compile()
 
-fact = Fact(
-    fact_id=uuid4(),
-    entity_id="agent_7",
-    fact_type="tool_call",
-    _payload={"tool": "shell", "command": "rm -rf ./build", "risk": "destructive"},
-    timestamp=Decimal("0"),
-)
-signal = Signal(
-    signal_id=uuid4(),
-    fact=fact,
-    signal_type="tool_call_requested",
-    timestamp=Decimal("0"),
-)
+def tool_call(payload):
+    fact = Fact(
+        fact_id=uuid4(),
+        entity_id="agent_7",
+        fact_type="tool_call",
+        _payload=payload,
+        timestamp=Decimal("0"),
+    )
+    return Signal(
+        signal_id=uuid4(),
+        fact=fact,
+        signal_type="tool_call_requested",
+        timestamp=Decimal("0"),
+    )
 
-decision = engine.evaluate(signal)
-
-print(decision.effects)
-# (Effect(effect_type='REQUIRE_APPROVAL', payload={'command': 'rm -rf ./build'}, rule_id='approve_destructive_commands'),)
+decision = engine.evaluate(
+    tool_call({"tool": "shell", "command": "rm -rf ./build", "risk": "destructive"})
+)
+print([effect.effect_type for effect in decision.effects])
+# ['REQUIRE_APPROVAL']
 
 trace = decision.trace.rule_traces[0]
-print(trace.condition_tree.description, "->", trace.condition_tree.result)
-# AND -> True
+print(trace.outcome, "|", trace.condition_tree.description, "->", trace.condition_tree.truth.value)
+# matched | AND -> true
+
+decision = engine.evaluate(tool_call({"tool": "shell", "command": "ls"}))
+print(decision.effects, decision.has_unknowns)
+# () True
+print(decision.unknown_rules[0].condition_tree.children[1].detail)
+# field 'risk' is missing
 ```
 
 The `DecisionEngine` must be compiled before evaluation. A second signal for
 `agent_7` reuses that entity's context. The rule only describes the decision:
 the application that runs the agent applies `REQUIRE_APPROVAL`, for example
-by asking a human before running the command. See
-[`examples/end_to_end.py`](./examples/end_to_end.py) for a larger scenario and
-[`docs/usage.md`](./docs/usage.md) for rules from other domains.
+by asking a human before running the command.
 
-## Known limitations
+The second call carries no `risk` field: the rule cannot be decided, so it
+does not fire, and the decision reports it. A guardrail that must fail closed
+treats `decision.has_errors or decision.has_unknowns` as a refusal. See
+[`examples/end_to_end.py`](./examples/end_to_end.py) for a larger scenario
+and [`docs/usage.md`](./docs/usage.md) for rules from other domains.
 
-- `RuleTrace.duration_ms` is always `Decimal("0")`; execution time
-  is not measured.
-- Chained `AND`/`OR` conditions remain nested in the trace; evaluation and
-  short-circuiting still work.
-- The default stores are not persistent: `InMemoryContextStore` has no size
-  limit or eviction, and `InMemoryFactStore` keeps at most `max_facts` facts
-  (100,000 by default). They are not suitable as durable storage for
-  long-running production workloads without an application-managed adapter.
-- A cascade is not one transaction: each hop commits its own context.
-- There are no time windows, state transitions, or `engine.replay()` in this
+## Definitions and trust boundaries
+
+- Rule actions are trusted code, run in the engine's process: the Core does
+  not sandbox them. Process isolation, as in `sinmonto-mcp`, is the boundary
+  against hostile code.
+- The default stores are not persistent: `InMemoryContextStore` never evicts
+  a context (evicting one would restart its entity at version 1), and
+  `InMemoryFactStore` keeps at most `max_facts` facts (100,000 by default).
+  Durable storage belongs to adapters such as `sinmonto-sqlite`.
+- The fact store is the log of the facts evaluated; it is not part of the
+  atomic save of contexts.
+- Time windows, state machines and `engine.replay()` are not part of this
   release.
-- Opaque mutable objects nested inside a frozen value are copied but are not
-  recursively frozen by Sinmonto; callers should avoid mutating them.
-- The JSON encoder does not serialize `set` or `frozenset` values.
-- The static-import check for offline Core imports is an AST test, not a proof
-  against all dynamic imports or runtime network access.
 
-The full list, each with the test that shows the behavior, is in section 8
-of [`docs/core-spec.md`](./docs/core-spec.md).
-
+Section 9 of [`docs/core-spec.md`](./docs/core-spec.md) gives the details.
 See [`docs/core-spec.md`](./docs/core-spec.md) for the Core contract,
 [`docs/production.md`](./docs/production.md) for integration guarantees and
-responsibilities, and [`docs/benchmarks/latest.md`](./docs/benchmarks/latest.md)
-for measured performance.
+responsibilities, [`docs/benchmarks/latest.md`](./docs/benchmarks/latest.md)
+for measured performance, and
+[`docs/migration-0.2.md`](./docs/migration-0.2.md) to upgrade from 0.1.
 
 ## Using sinmonto
 

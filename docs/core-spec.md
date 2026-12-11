@@ -196,7 +196,11 @@ construction: `a & b & c`, `a & (b & c)` and `(a & b) & c` are the same
 condition. Evaluation follows the strong Kleene tables: `AND` is `FALSE` as
 soon as a child is `FALSE`, `TRUE` when all are `TRUE`, `UNKNOWN` otherwise;
 `OR` dually; `NOT` exchanges `TRUE` and `FALSE` and keeps `UNKNOWN`.
-`AND()` is `TRUE`, `OR()` is `FALSE`. `AND` stops at the first `FALSE` child
+`AND()` is `TRUE`, `OR()` is `FALSE`. A condition is at most 100 levels deep
+(a field condition counts as one level; flattening does not add levels); a
+deeper one raises `InvalidConditionError` at construction, so compilation,
+evaluation, analysis and traces never reach Python's recursion limit.
+`AND` stops at the first `FALSE` child
 and `OR` at the first `TRUE` child; `UNKNOWN` does not stop them, and the
 short-circuit never changes the result.
 
@@ -259,8 +263,11 @@ of its scope; otherwise it is indexed on the fields it references, and is a
 candidate only for a fact that has one of them. A condition depends only on
 the fields it references, so a rule left out is `FALSE` on that fact: the
 candidates are exactly the rules that can be `TRUE` or `UNKNOWN`, plus some
-that are `FALSE`. The candidates of the scope are evaluated by decreasing
-priority, then registration order.
+that are `FALSE`. A rule with `on` is indexed under each of its fact types:
+the candidates of a fact are looked up among the rules of its scope only, so
+the cost of an evaluation follows the number of rules in scope, not the
+number of rules compiled. The candidates of the scope are evaluated by
+decreasing priority, then registration order.
 
 **Outcomes.** Each candidate gets a `RuleTrace` with `outcome`:
 `"matched"` (`TRUE`: its action ran and its effects, deltas and derived
@@ -287,14 +294,16 @@ dropped and listed in `DecisionTrace.hops` with the status `"dropped"`;
 **Atomicity.** During a cascade, each entity has one working context: the
 first hop on an entity reads its latest saved context
 (`ContextStore.get_latest`), and later hops on the same entity continue from
-the working context. Deltas are visible to the following rules and hops of
+the working context. `get_latest` must return `None` or a `FrozenContext` of
+the requested entity; anything else raises `ContextCorruptionError`, whatever
+the error policy. Deltas are visible to the following rules and hops of
 that entity, never to other entities. At the end of the cascade, the engine
 saves one new context per visited entity, version = version read + 1, in a
 single `ContextStore.save_all()` call, which is atomic. If anything reaches
 the caller before or during that call (`StaleContextError`, `ClockError`,
-`FactSchemaError`, `RuleEvaluationError` or `MaxDerivedDepthExceededError`
-under `"fail_loud"`), no context of the cascade is saved: a retry starts
-again from the same saved state.
+`FactSchemaError`, `ContextCorruptionError`, or `RuleEvaluationError` and
+`MaxDerivedDepthExceededError` under `"fail_loud"`), no context of the
+cascade is saved: a retry starts again from the same saved state.
 
 **Time.** After the rules of each hop, the engine reads `clock.now()`. It must
 return a finite `Decimal` that is not earlier than the timestamp of the last
@@ -357,10 +366,11 @@ order.
 
 `trace_id` is deterministic: a UUID version 5 computed from the engine
 fingerprint, the root `signal_id` and the versions written for each entity.
-`engine.fingerprint` is the SHA-256 of the canonical encoding of the
-declarative part of the engine: configuration, schemas, and for each rule in
-registration order its kind, `rule_id`, priority, scope, condition and
-declaration. Rule actions are code and are identified by their `rule_id`.
+`engine.fingerprint` is the SHA-256 of the declarative part of the engine,
+written with the format-1 writing rules: configuration, schemas, and for
+each rule in registration order its kind, `rule_id`, priority, scope,
+condition and declaration. This text is only hashed, never decoded, so it is
+not limited to the 100 levels that `decode()` accepts. Rule actions are code and are identified by their `rule_id`.
 With identical inputs, the same registration order and a controlled clock,
 decisions, effects, orders, contexts, traces and `trace_id` are identical,
 whatever `PYTHONHASHSEED`: a reference probe is replayed in separate

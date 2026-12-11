@@ -207,8 +207,13 @@ mis à plat à la construction : `a & b & c`, `a & (b & c)` et `(a & b) & c`
 sont la même condition. L'évaluation suit les tables de Kleene fortes :
 `AND` vaut `FALSE` dès qu'un enfant vaut `FALSE`, `TRUE` quand tous valent
 `TRUE`, `UNKNOWN` sinon ; `OR` de façon duale ; `NOT` échange `TRUE` et
-`FALSE` et garde `UNKNOWN`. `AND()` vaut `TRUE`, `OR()` vaut `FALSE`. `AND`
-s'arrête au premier enfant `FALSE` et `OR` au premier enfant `TRUE` ;
+`FALSE` et garde `UNKNOWN`. `AND()` vaut `TRUE`, `OR()` vaut `FALSE`. Une
+condition a au plus 100 niveaux (une condition de champ compte pour un
+niveau ; la mise à plat n'en ajoute pas) ; une condition plus profonde lève
+`InvalidConditionError` à la construction, de sorte que compilation,
+évaluation, analyse et traces n'atteignent jamais la limite de récursion de
+Python. `AND` s'arrête au premier enfant `FALSE` et `OR` au premier enfant
+`TRUE` ;
 `UNKNOWN` ne les arrête pas, et le court-circuit ne change jamais le
 résultat.
 
@@ -275,9 +280,12 @@ fait de sa portée ; sinon elle est indexée sur les champs qu'elle référence,
 et n'est candidate que pour un fait qui en possède un. Une condition ne
 dépend que des champs qu'elle référence : une règle écartée vaut donc
 `FALSE` sur ce fait. Les candidates sont exactement les règles qui peuvent
-valoir `TRUE` ou `UNKNOWN`, plus certaines qui valent `FALSE`. Les candidates
-de la portée sont évaluées par priorité décroissante, puis dans l'ordre
-d'enregistrement.
+valoir `TRUE` ou `UNKNOWN`, plus certaines qui valent `FALSE`. Une règle avec
+`on` est indexée sous chacun de ses types de fait : les candidates d'un fait
+sont cherchées parmi les seules règles de sa portée, si bien que le coût
+d'une évaluation suit le nombre de règles de la portée, pas le nombre de
+règles compilées. Les candidates de la portée sont évaluées par priorité
+décroissante, puis dans l'ordre d'enregistrement.
 
 **Issues.** Chaque candidate reçoit une `RuleTrace` avec `outcome` :
 `"matched"` (`TRUE` : son action s'est exécutée et ses effets, deltas et
@@ -305,15 +313,17 @@ l'appelant à la place).
 **Atomicité.** Pendant une cascade, chaque entité a un seul contexte de
 travail : le premier hop sur une entité lit son dernier contexte enregistré
 (`ContextStore.get_latest`), et les hops suivants sur la même entité
-repartent du contexte de travail. Les deltas sont visibles des règles et des
-hops suivants de cette entité, jamais des autres entités. À la fin de la
-cascade, le moteur enregistre un nouveau contexte par entité visitée,
-version = version lue + 1, en un seul appel à `ContextStore.save_all()`, qui
-est atomique. Si quoi que ce soit remonte à l'appelant avant ou pendant cet
-appel (`StaleContextError`, `ClockError`, `FactSchemaError`,
-`RuleEvaluationError` ou `MaxDerivedDepthExceededError` sous `"fail_loud"`),
-aucun contexte de la cascade n'est enregistré : un réessai repart du même
-état enregistré.
+repartent du contexte de travail. `get_latest` doit renvoyer `None` ou un
+`FrozenContext` de l'entité demandée ; toute autre valeur lève
+`ContextCorruptionError`, quelle que soit la politique d'erreur. Les deltas
+sont visibles des règles et des hops suivants de cette entité, jamais des
+autres entités. À la fin de la cascade, le moteur enregistre un nouveau
+contexte par entité visitée, version = version lue + 1, en un seul appel à
+`ContextStore.save_all()`, qui est atomique. Si quoi que ce soit remonte à
+l'appelant avant ou pendant cet appel (`StaleContextError`, `ClockError`,
+`FactSchemaError`, `ContextCorruptionError`, ou `RuleEvaluationError` et
+`MaxDerivedDepthExceededError` sous `"fail_loud"`), aucun contexte de la
+cascade n'est enregistré : un réessai repart du même état enregistré.
 
 **Temps.** Après les règles de chaque hop, le moteur lit `clock.now()`. La
 valeur doit être un `Decimal` fini qui n'est pas antérieur à l'horodatage du
@@ -378,10 +388,12 @@ mappings sont écrits dans un ordre canonique.
 
 `trace_id` est déterministe : un UUID version 5 calculé à partir de
 l'empreinte du moteur, du `signal_id` racine et des versions écrites pour
-chaque entité. `engine.fingerprint` est le SHA-256 de l'encodage canonique
-de la partie déclarative du moteur : configuration, schémas, et pour chaque
-règle dans l'ordre d'enregistrement son genre, son `rule_id`, sa priorité, sa
-portée, sa condition et sa déclaration. Les actions des règles sont du code,
+chaque entité. `engine.fingerprint` est le SHA-256 de la partie
+déclarative du moteur, écrite selon les règles d'écriture du format 1 :
+configuration, schémas, et pour chaque règle dans l'ordre d'enregistrement
+son genre, son `rule_id`, sa priorité, sa portée, sa condition et sa
+déclaration. Ce texte est seulement haché, jamais décodé : il n'est pas
+limité aux 100 niveaux qu'accepte `decode()`. Les actions des règles sont du code,
 identifié par leur `rule_id`. Avec des entrées identiques, le même ordre
 d'enregistrement et une horloge maîtrisée, décisions, effets, ordres,
 contextes, traces et `trace_id` sont identiques, quel que soit

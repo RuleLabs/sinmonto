@@ -19,6 +19,8 @@ from types import MappingProxyType
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from json.encoder import encode_basestring_ascii as _json_str
+
 from . import codec
 from ._context import (
     ContextStore,
@@ -39,6 +41,7 @@ from ._dsl import (
 )
 from ._exceptions import (
     ClockError,
+    ContextCorruptionError,
     DuplicateRuleError,
     EngineAlreadyCompiledError,
     EngineConfigurationError,
@@ -264,6 +267,7 @@ class DecisionEngine:
         self._position: dict[str, int] = {}
         self._analysis: dict[str, frozenset[Truth]] = {}
         self._fingerprint = ""
+        self._trace_hash: Any = None
         self._lock = threading.RLock()
 
     # --- configuration ---------------------------------------------------
@@ -338,6 +342,12 @@ class DecisionEngine:
                 codec._encode_frozen(description).encode("ascii")
             ).hexdigest()
             self._analysis = analysis
+            # Préfixe du nom du trace_id (voir _trace_id), haché une fois.
+            self._trace_hash = hashlib.sha1(
+                _TRACE_NAMESPACE.bytes
+                + ("[" + _json_str(self._fingerprint) + ",").encode("ascii"),
+                usedforsecurity=False,
+            )
             self._index = index
             self._scoped = scoped
             self._ordered = ordered
@@ -402,7 +412,7 @@ class DecisionEngine:
             entity_id = sig.entity_id
             entry = working.get(entity_id)
             if entry is None:
-                entry = _Entry(self._context_store.get_latest(entity_id))
+                entry = _Entry(self._load(entity_id))
                 working[entity_id] = entry
             ctx = EvaluationContext(entity_id, entry.base_version, thaw(entry.values))
             snapshot = entry.values
@@ -498,11 +508,7 @@ class DecisionEngine:
             for sid, eid, d, pid, status in hops
         )
         root_version = versions[signal.entity_id]
-        trace_id = uuid.uuid5(_TRACE_NAMESPACE, codec._encode_frozen([
-            self._fingerprint,
-            str(signal.signal_id),
-            [[eid, versions[eid]] for eid in sorted(versions)],
-        ]))
+        trace_id = self._trace_id(signal.signal_id, versions)
         trace = DecisionTrace(
             trace_id=trace_id,
             signal_id=signal.signal_id,
@@ -523,6 +529,40 @@ class DecisionEngine:
             has_unknowns=bool(unknown),
             unknown_rules=tuple(unknown),
         )
+
+    def _trace_id(self, signal_id: uuid.UUID, versions: Mapping[str, int]) -> uuid.UUID:
+        """uuid5(_TRACE_NAMESPACE, text), where text is the format-1 encoding
+        of [fingerprint, str(signal_id), [[entity, version], ...]] with the
+        entities sorted. The constant prefix of the hashed bytes is hashed
+        once at compile(); the rest is written with the JSON string encoder
+        that format 1 uses, so the text is the same."""
+        rest = (
+            _json_str(str(signal_id)) + ",["
+            + ",".join("[" + _json_str(eid) + "," + str(versions[eid]) + "]"
+                       for eid in sorted(versions))
+            + "]]"
+        )
+        h = self._trace_hash.copy()
+        h.update(rest.encode("ascii"))
+        return uuid.UUID(bytes=h.digest()[:16], version=5)
+
+    def _load(self, entity_id: str) -> FrozenContext | None:
+        """The saved context of an entity, checked: a store that returns
+        anything but None or a FrozenContext of that entity is corrupt."""
+        base = self._context_store.get_latest(entity_id)
+        if base is None:
+            return None
+        if not isinstance(base, FrozenContext):
+            raise ContextCorruptionError(
+                f"get_latest({entity_id!r}) returned {type(base).__name__}, "
+                "not a FrozenContext or None"
+            )
+        if base.entity_id != entity_id:
+            raise ContextCorruptionError(
+                f"get_latest({entity_id!r}) returned the context of entity "
+                f"{base.entity_id!r}"
+            )
+        return base
 
     def _candidates(self, signal: Signal, fact: Fact | None) -> list[_Info]:
         """The candidate rules of the scope, by priority then registration."""

@@ -24,6 +24,8 @@ _PAIRS = {
     "SECURITY.md": "docs/fr/SECURITY.md",
     "TRADEMARK.md": "docs/fr/TRADEMARK.md",
     "docs/core-spec.md": "docs/fr/core-spec.md",
+    "docs/codec-format.md": "docs/fr/codec-format.md",
+    "docs/migration-0.2.md": "docs/fr/migration-0.2.md",
     "docs/production.md": "docs/fr/production.md",
     "docs/benchmarks/latest.md": "docs/fr/benchmarks/latest.md",
 }

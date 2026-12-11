@@ -13,12 +13,15 @@ technical impossibility appears, report the reproducer and its observable
 impact before proposing a contract change.
 
 1. No full Rete network; use lightweight alpha indexing by field name.
-2. `EvaluationContext` is mutable during a cycle and becomes a frozen
-   `FrozenContext` at commit; it is not a persistent data structure.
+2. `EvaluationContext` is mutable during a cycle; the engine turns each
+   entity's working context into a frozen `FrozenContext` and saves them all
+   in one atomic `ContextStore.save_all()` at the end of the cascade. It is
+   not a persistent data structure.
 3. `Signal` (trigger) and `Fact` (information) are distinct types.
 4. Effects are data. Rules do not perform network calls, database writes or
    other side effects; an application-owned executor applies effects.
-5. Every evaluated condition, true or false, is represented in the trace.
+5. Every evaluated condition, `TRUE`, `FALSE` or `UNKNOWN`, is represented
+   in the trace; a rule fires only on `TRUE`.
 6. The Core does not provide multi-day durability. `ContextStore` and
    `FactStore` are interfaces with in-memory defaults.
 7. Time is injected through `Clock`; the engine does not call `time.time()`.
@@ -35,8 +38,10 @@ impact before proposing a contract change.
   `sinmonto._engine` or `sinmonto._core`.
 - Internal Python modules use a leading underscore. Keep tests in `tests/`.
 - Update `docs/core-spec.md`, `docs/usage.md` and `docs/production.md` when
-  observable behavior or integration responsibilities change, and keep the
-  French versions in `docs/fr/` in step with the English documents.
+  observable behavior or integration responsibilities change (and
+  `docs/codec-format.md` with `docs/codec-vectors.json` if the encoding of
+  values changes), and keep the French versions in `docs/fr/` in step with
+  the English documents.
 - The Core must remain free of runtime third-party dependencies.
 
 ## Tests

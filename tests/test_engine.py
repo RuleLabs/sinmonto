@@ -405,6 +405,33 @@ def test_stale_context_at_the_end_saves_nothing() -> None:
     assert dict(store.get_latest("B").values) == {"other": True}
 
 
+def test_a_store_returning_a_wrong_context_is_a_corruption() -> None:
+    """get_latest() doit rendre None ou un FrozenContext de l'entité demandée.
+    Avant : un objet quelconque levait une AttributeError brute, et le
+    contexte d'une autre entité était accepté en silence (l'entité évaluée
+    repartait des valeurs de l'autre)."""
+    from sinmonto import ContextCorruptionError, ContextStore, FrozenContext
+
+    class Broken(ContextStore):
+        def __init__(self, returned):
+            self.returned, self.saved = returned, []
+
+        def get_latest(self, entity_id):
+            return self.returned
+
+        def save_all(self, contexts):
+            self.saved.extend(contexts)
+
+    for returned in ("not a context", {"version": 1},
+                     FrozenContext("other", 3, {"secret": 1}, (), TS)):
+        for policy in ("continue", "fail_fast", "fail_loud"):
+            store = Broken(returned)
+            engine = _engine(Rule("r", action=lambda c, f: {"k": 1}),
+                             context_store=store, config=EngineConfig(rule_error_policy=policy))
+            exc = _raises(ContextCorruptionError, lambda: engine.evaluate(make_signal({})))
+            assert "get_latest('e1')" in str(exc) and store.saved == []
+
+
 # --- déclarations --------------------------------------------------------------
 
 def test_declarations_are_enforced() -> None:
@@ -578,6 +605,27 @@ def test_trace_id_is_deterministic() -> None:
     engine.evaluate(signal)
     second_evaluation = engine.evaluate(signal).trace.trace_id  # version 2
     assert second_evaluation != first
+
+
+def test_trace_id_is_uuid5_of_the_canonical_text() -> None:
+    """trace_id = uuid5(espace de noms, encodage format 1 de [empreinte,
+    signal_id, [[entité, version], ...]] trié) ; le moteur hache le préfixe
+    constant une fois, le résultat doit rester exactement celui-ci, y compris
+    pour des noms d'entité à échapper."""
+    from sinmonto import codec
+    from sinmonto._engine import _TRACE_NAMESPACE
+
+    names = ["e1", 'quote"d', "back\\slash", "z\u00e9\u2028\x7f", "\U0001f600", "a b"]
+    engine = _engine(Rule("r", on="transaction",
+                          action=lambda c, f: [derived(n, "child") for n in names[1:]]),
+                     Rule("c", on="child"), config=EngineConfig(max_derived_depth=1))
+    signal = make_signal({}, entity_id=names[0])
+    decision = engine.evaluate(signal)
+    versions = dict(decision.context_versions)
+    assert sorted(versions) == sorted(names)
+    text = codec.encode([engine.fingerprint, str(signal.signal_id),
+                         [[n, versions[n]] for n in sorted(versions)]])
+    assert decision.trace.trace_id == uuid.uuid5(_TRACE_NAMESPACE, text)
 
 
 def test_fingerprint_depends_on_the_declarative_part_only() -> None:

@@ -64,7 +64,9 @@ class RuleEvaluationError(EngineRuntimeError):
 
 
 class ContextCorruptionError(EngineRuntimeError):
-    """A commit() produced an inconsistent state."""
+    """The context store returned an inconsistent context: get_latest()
+    gave something other than None or a FrozenContext of the requested
+    entity. Raised whatever rule_error_policy is; nothing is saved."""
 
 
 class MaxDerivedDepthExceededError(EngineRuntimeError):

@@ -2,76 +2,81 @@
 
 *[Version française](./fr/production.md)*
 
-This guide sets out the operational limits of the Core. The in-memory stores
-provided are suitable for tests, demos and prototypes. An application that
-needs durable persistence, retention or coordination between processes must
-provide suitable adapters.
+This guide sets out what the Core guarantees in operation and what remains
+with the application. The in-memory stores provided are suitable for tests,
+demos and prototypes. An application that needs durable persistence,
+retention or coordination between processes provides suitable adapters, such
+as `sinmonto-sqlite`.
 
 ## 1. The cycle of an evaluation
 
 The application registers the rules, calls `compile()`, then passes a
-`Signal` to `DecisionEngine.evaluate()`. The engine returns a `Decision` after
-processing the queue of derived signals. The returned `Effect` objects are
-data objects: the application is responsible for executing them.
+`Signal` to `DecisionEngine.evaluate()`. The engine processes the signal and
+its cascade of derived signals, saves the contexts, and returns a
+`Decision`. The returned `Effect` objects are data: the application executes
+them.
 
-A rule's mutable state lives during its evaluation. A rule's context deltas
-are applied only if it matches. If a rule crashes, the direct mutations of
-the context made during that rule are rolled back before the error is
-handled.
+During the cascade, each entity has one working context. A rule's context
+changes are kept only if its condition is `TRUE` and it completes; if it
+fails, every change it made is rolled back before the error is handled. At
+the end of the cascade, the engine saves one new version per entity visited,
+in one call to `ContextStore.save_all()`, which saves all of them or none.
+If an exception reaches the caller before or during that call
+(`StaleContextError`, `ClockError`, `FactSchemaError`, or a rule error under
+`fail_loud`), no context of the evaluation is saved.
 
-The engine saves a context at each cascade hop, not at the end of a global
-transaction. An error at a later hop can therefore occur after one or more
-earlier contexts have already been saved. The Core offers no transactional
-rollback of the whole cascade. This point matters when several entities are
-touched by the same signal.
+The fact store is the log of the facts evaluated: each fact is appended at
+the start of its hop, and stays there if the evaluation fails afterwards. It
+is not part of the atomic save of contexts.
 
 ## 2. Concurrency and `StaleContextError`
 
 ### A single engine
 
 Calls to `evaluate()` on one `DecisionEngine` instance are serialized by a
-reentrant lock. This prevents two threads using that instance from advancing
-the same engine at the same time. This lock is not shared by other instances,
-nor by other processes.
+reentrant lock. This lock is not shared by other instances, nor by other
+processes.
 
 ### Several engines sharing a store
 
-The contract of `ContextStore.save()` is to reject a context version that is
-not strictly greater than the version already saved for the same entity.
-`InMemoryContextStore` performs the comparison and the write under a lock. If
-two engines read the same version and then compute the same next version
-number, only one can save it; the other receives `StaleContextError` instead
-of silently overwriting the concurrent work.
+The contract of `ContextStore.save_all()` is to save the contexts of one
+evaluation atomically, and to reject the whole save if one version is not
+strictly greater than the version already saved for its entity.
+`InMemoryContextStore` performs the check and the writes under a lock. If two
+engines read the same version of an entity, only one can save the next
+version; the other receives `StaleContextError` instead of silently
+overwriting the concurrent work, and saves nothing for any entity.
 
 `StaleContextError` propagates to the caller of `evaluate()`, whatever the
-internal rule error policy. It is not a rule error and the engine does not
-turn it into an ordinary `RuleTrace`. No automatic retry is performed.
+rule error policy. It is not a rule error and the engine does not retry. The
+repository checks this protocol exhaustively: every interleaving of three
+overlapping evaluations, and of two overlapping cascades over two entities,
+is equivalent to running them one after the other in the order of their
+saves.
 
 ### Reacting to a stale context
 
 The caller has two strategies: serialize the evaluations of an entity itself
-(a single writer per entity), or catch `StaleContextError`, reread the
-current context and run the evaluation again with the signal concerned. Such
-a retry re-executes the rules: their actions must therefore be idempotent and
-must not perform external effects themselves. Prefer returning an `Effect`,
-then handling that effect separately with a deduplication policy suited to
-the application.
+(a single writer per entity), or catch `StaleContextError` and evaluate the
+signal again. A failed evaluation saves nothing, so a retry starts from the
+stored state, as if the failed attempt had not happened. The retry
+re-executes the rules: their actions must not perform external effects
+themselves. Return an `Effect`, then handle it after the decision with a
+deduplication policy suited to the application.
 
-### What a retry replays
+### A custom store
 
-`evaluate()` is not transactional across hops: each hop commits its context.
-If a derived hop fails (for example under the `fail_loud` policy), the
-context of hop 0 is already saved. Running the same signal again then
-replays hop 0 on top of that context. Example fixed by
-`test_c1_retry_after_hop_error_replays_hop_zero`: a hop 0 rule increments
-`n`, a hop 1 rule raises; after the first call, the context is at version 1
-with `n=1`; after the retry, at version 2 with `n=2`. An application that
-retries must therefore take already committed contexts into account, or
-design its rules so that replaying hop 0 has no consequence.
+A custom store implements the atomic version check in `save_all()` itself,
+for every context of the call: in a SQL database, one transaction that
+locks the rows or the database, reads the stored versions, and writes all
+contexts or none. A `get_latest()` followed by an unconditional write does
+not protect against lost updates.
 
-A custom store must itself implement the atomic version check in `save()`. A
-plain `get_latest()` followed by an unconditional write does not protect
-against lost updates.
+`get_latest(entity_id)` returns `None` or the latest `FrozenContext` of that
+entity. Any other answer, such as the context of another entity after a
+wrong key in a cache, raises `ContextCorruptionError`, whatever the error
+policy: the engine stops the evaluation and saves nothing, rather than
+deciding on the state of another entity.
 
 ## 3. In-memory stores and retention
 
@@ -81,83 +86,70 @@ several processes.
 
 ### `InMemoryContextStore`
 
-The store keeps the latest `FrozenContext` for each `entity_id`. It has no
-size limit, no TTL and no eviction mechanism. Its memory use therefore grows
-with the number of distinct entity identifiers and the size of their
-contexts. It is suited to trials, demos and prototypes, not to production
-retention without an explicit policy.
+The store keeps the latest `FrozenContext` of each `entity_id`, with no size
+limit, TTL or eviction: evicting a context would restart its entity at
+version 1 and break the version check that prevents lost updates. Its memory
+use grows with the number of distinct entities and the size of their
+contexts. Retention is a policy of a durable store.
 
 ### `InMemoryFactStore`
 
-The store uses a circular buffer and keeps at most `max_facts` facts; the
-default value is `100_000`. When full, the oldest fact is evicted when a new
-fact identifier is added. The limit is on the number of facts, not on the
-total size in bytes. Putting a fact again with an identifier already present
-replaces the stored value without adding a second position in the buffer
-order.
-
-`InMemoryFactStore` is excluded from the concurrency guarantee of section 2.
-The engine calls only `append()`, always under its instance's lock; reads
-made by the application do not go through that lock. `get()` and `query()`
-walk the store's state without a lock shared with `append()`. A `query()`
-that runs concurrently with appends can raise
-`RuntimeError: deque mutated during iteration` or `KeyError`; no consistent
-view is guaranteed during appends or evictions, and concurrent `append()`
-calls coming from several engines or threads are not synchronized either.
-The caller must serialize these operations or provide a `FactStore` suited
-to its concurrency model.
+The store keeps at most `max_facts` facts (100,000 by default) in a ring
+buffer: when it is full, the oldest fact is evicted. The limit is on the
+number of facts, not on their size in bytes. Appending a known `fact_id`
+again replaces the stored fact without a second position. Every operation
+holds the store's lock, so `get()` and `query()` see a consistent state while
+other threads append. `query()` scans the facts in insertion order: it is
+meant for tests and prototypes, not as an analytical database.
 
 ### Decision traces
 
-The Core returns `DecisionTrace` in each `Decision`, but the in-memory stores
-do not themselves keep decision traces. The retention clause that covers
-traces applies to an adapter that chooses to store them; it creates no
-automatic retention in the Core.
+The Core returns a `DecisionTrace` in each `Decision`; the stores do not keep
+traces. Keeping them, and for how long, belongs to the application.
 
 ## 4. Causality, cascade and errors
 
-The cascade processes derived signals in FIFO order. The context of each hop
-is loaded and saved under the entity identifier of that hop's signal. The
-final `Decision` keeps the identity of the root signal; it aggregates the
-effects and traces of the cascade, but does not return a separate `Decision`
-for each entity touched.
+The cascade processes derived signals in FIFO order. Each hop works on the
+context of its signal's entity; the deltas of a hop are visible to the later
+hops of the same entity, never to other entities. The `Decision` keeps the
+identity of the root signal and aggregates the effects and traces of the
+whole cascade. `Decision.context_versions` gives the version written for each
+entity, each `RuleTrace` carries the `entity_id` of its hop, and
+`DecisionTrace.hops` lists every signal of the cascade, including those where
+no rule fired.
 
-The default derived depth is at most three hops, in addition to the root hop.
-With the default internal `continue` policy, a signal that would exceed the
-limit is dropped, an error entry is added to the trace and
-`Decision.has_errors` is `True`. The `fail_loud` policy, if enabled in the
-internal configuration, raises `MaxDerivedDepthExceededError`. These internal
-options are not a public configuration interface in the current constructor.
+The derived depth is at most `max_derived_depth` hops beyond the root (3 by
+default, set with `EngineConfig`). With the `continue` and `fail_fast`
+policies, a signal that would exceed it is dropped, listed in `hops` with
+status `"dropped"`, and `Decision.has_errors` is `True`. With `fail_loud`,
+`MaxDerivedDepthExceededError` reaches the caller and nothing is saved.
 
-`Decision.context_version` is the latest version of the root context when the
-cascade is over. The aggregated trace has no `entity_id` field per
-`RuleTrace`, and the recipe
-`any(t.hop > 0 for t in decision.trace.rule_traces)` does not see a derived
-signal that triggers no candidate rule. See also the
-[Core contract](./core-spec.md#4-evaluation-order-and-decision).
+A rule whose condition is `UNKNOWN` does not fire; `Decision.has_unknowns`
+and `Decision.unknown_rules` report it. A guardrail that must fail closed
+refuses when `has_errors or has_unknowns` is true.
 
 ## 5. Application responsibilities
 
 - Choose durable storage and a retention policy if state must survive a
   restart or grow beyond a prototype.
-- Define the concurrency strategy between engines, threads and processes.
-- Make actions idempotent, in particular if the caller retries after
-  `StaleContextError`.
+- Define the concurrency strategy between engines, threads and processes,
+  and retry after `StaleContextError` where it fits.
+- Keep actions free of external side effects, so that a retry is safe.
 - Guarantee the order of evaluations. The engine processes each call to
   `evaluate()` in the order it receives it; across several threads, the lock
   prevents interleaving but does not fix an order. The determinism
   guarantees assume the same signals submitted in the same order: if order
   matters for an entity, the application fixes it before calling the engine.
-- Execute the `Effect` objects after the decision and provide the
-  deduplication or delivery guarantees suited to its system.
-- Do not assume that a whole cascade is transactional; a context saved at an
-  earlier hop can persist if a later hop fails.
-- Serialize access to `InMemoryFactStore` when reads and writes can overlap,
-  or provide a thread-safe adapter.
+- Execute the `Effect` objects after the decision, with the deduplication or
+  delivery guarantees suited to its system.
+- Decide what an `UNKNOWN` condition means for each decision: refuse, ask a
+  human, or accept.
+- Inject a clock that does not go back in time for an entity.
 
-The Core promises neither durable persistence, nor distributed coordination,
-nor exactly-once effects, nor atomic rollback of a complete cascade. These
-guarantees belong to the application and its adapters.
+The Core guarantees that the contexts of one evaluation are saved together
+or not at all, given a store whose `save_all()` honors its contract. It
+promises neither durable persistence, nor distributed coordination, nor
+exactly-once effects: these belong to the application and its adapters.
 
 ## 6. Useful checks
 
@@ -166,9 +158,13 @@ The repository's test suite covers, among others:
 - `test_c1_store_stale_save_raises`
 - `test_c1_engine_two_threads_no_lost_update`
 - `test_c1_two_engines_shared_store_stale_error`
-- `test_c1_retry_after_hop_error_replays_hop_zero`
+- `test_c1_retry_after_hop_error_is_idempotent`
+- `test_c3_nothing_is_saved_when_an_error_reaches_the_caller`
+- `test_c3_every_interleaving_of_three_evaluators_is_serializable`
+- `test_c3_concurrent_engines_with_retry_lose_no_update`
+- `test_save_all_is_all_or_nothing`
 - `test_d1_alternating_entities_do_not_leak_context`
 - `test_d1_cross_entity_cycle_stops_at_max_depth_with_trace`
+- `test_c1_fact_store_query_is_isolated_from_append`
 - `test_c2_values_nested_mutation_raises`
-- `test_c3_fact_payload_nested_mutation_raises`
-- `test_e2_core_has_only_stdlib_or_internal_static_imports`
+- `test_e2_core_runs_without_network_processes_or_file_writes`

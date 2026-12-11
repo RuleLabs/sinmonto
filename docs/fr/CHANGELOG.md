@@ -12,6 +12,118 @@ les fausses pistes — est conservé dans le journal d'intégration du dépôt i
 il n'est pas distribué avec le dépôt public. Ce fichier-ci reste volontairement
 lisible en quelques minutes.
 
+## [0.2.0] - 2026-12-11
+
+0.2.0 fait suite à un audit mathématique du Core (2026-12-11). Elle change
+le sens des conditions, les valeurs admises, la forme des traces et la façon
+dont une cascade est enregistrée : lisez le
+[guide de migration](migration-0.2.md) avant de mettre à jour. Toutes les
+limites listées pour 0.1.0 sont résolues ; ce qui reste, ce sont des
+définitions du contrat, dans la section 9 de
+[`docs/fr/core-spec.md`](core-spec.md).
+
+### Ajouté
+- Logique à trois valeurs (Kleene forte) : `Truth` (`TRUE`, `FALSE`,
+  `UNKNOWN` ; pas un booléen), `Field.exists()`, `ConditionTrace.truth` et
+  `detail`, `Decision.has_unknowns` et `unknown_rules`.
+- Un univers de valeurs fermé, dates comprises (`datetime.date`,
+  `datetime.datetime` avec fuseau), et le module public `sinmonto.codec` :
+  encodage texte canonique à aller-retour exact, spécifié avec 68 vecteurs
+  de test dans [`docs/fr/codec-format.md`](codec-format.md).
+- `EngineConfig`, la configuration publique de `DecisionEngine`.
+- Portées des règles : `on=` (types de fait, indexés : une évaluation ne
+  regarde que les règles de la portée du fait) et `on_signal=` (types de
+  signal).
+- Déclarations `emits=`, `writes=` et `derives=`, vérifiées à chaque
+  déclenchement.
+- `FactSchema` et `FactSchemaError` : un fait racine est vérifié avant toute
+  règle, les conditions sont vérifiées à `compile()`, et
+  `engine.analysis()` donne les valeurs de vérité que chaque condition peut
+  prendre (analyse sûre).
+- `HopTrace` et `DecisionTrace.hops` (chaque signal d'une cascade, signaux
+  abandonnés compris), `RuleTrace.entity_id` et `error`,
+  `Decision.context_versions`.
+- `ContextStore.save_all()` : les contextes d'une évaluation sont
+  enregistrés de façon atomique.
+- `engine.fingerprint` (SHA-256 de la partie déclarative du moteur) et un
+  `trace_id` déterministe.
+- Tests : tests de propriétés (Hypothesis, `pip install "sinmonto[test]"`)
+  des lois de Kleene, du codec et de l'analyse des schémas ; un modèle
+  exhaustif des entrelacements du protocole des stores ; un contrôle à
+  l'exécution que le Core n'ouvre aucune socket, ne lance aucun processus et
+  n'écrit aucun fichier ; les sondes de l'audit ; CI sous Linux, macOS et
+  Windows avec CPython 3.11 à 3.14.
+- [`docs/fr/migration-0.2.md`](migration-0.2.md) et
+  [`docs/fr/codec-format.md`](codec-format.md), en anglais et en français.
+
+### Modifié
+- Une condition sur un champ absent vaut `UNKNOWN` (elle valait faux) ;
+  `x != r` vaut `NOT (x == r)` ; deux valeurs de sortes différentes ne sont
+  pas égales (`True == 1` est faux) et n'ont pas d'ordre entre elles ; un NaN
+  rend une comparaison `UNKNOWN` ; les nombres se comparent par valeur
+  exacte, quel que soit le contexte décimal du thread.
+- `AND` dans `AND` et `OR` dans `OR` sont mis à plat à la construction ; une
+  condition a au plus 100 niveaux.
+- Une référence est une valeur de l'univers sans NaN ; `in_()` refuse une
+  chaîne ; une comparaison d'ordre demande une référence ordonnable.
+- Une valeur hors de l'univers lève `TypeError` (elle était copiée sans être
+  gelée) ; une datetime avec fuseau est conservée avec un décalage UTC fixe ;
+  une datetime sans fuseau lève `ValueError`.
+- Une cascade est atomique : une nouvelle version par entité visitée,
+  enregistrées en un seul `save_all()` à la fin ; rien n'est enregistré
+  quand une exception remonte à l'appelant.
+- Un signal dérivé au-delà de `max_derived_depth` figure dans
+  `DecisionTrace.hops` avec le statut `"dropped"` (c'était une pseudo-trace
+  de règle `__max_derived_depth__`).
+- `RuleTrace.matched` et `EvaluationResult.matched` deviennent `outcome` et
+  `truth` ; une erreur de règle est tracée avec `error` et sans arbre de
+  condition ; `RuleTrace.duration_ms` est retiré.
+- Les priorités sont des `int` dans l'intervalle des entiers signés sur
+  64 bits.
+- `Fact`, `Signal` et `Effect` vérifient leurs champs à la construction ;
+  les horodatages sont des `Decimal` finis.
+- `sinmonto.__all__` passe de 39 à 45 noms.
+- Coûts : [`docs/fr/benchmarks/latest.md`](benchmarks/latest.md) mesure
+  0.2.0 face à 0.1.0.
+
+### Corrigé
+Constats de l'audit mathématique, chacun avec un test de non-régression
+(`tests/test_audit_2026_12_11.py`, `tests/test_p1_logic_properties.py`) :
+- Une comparaison indécidable (champ absent, NaN, types sans rapport)
+  devenait fausse sans aucun signal, et un `NOT` la rendait vraie :
+  `x > 100` et `x <= 100` pouvaient être faux tous les deux, et une règle
+  `~(Field("vip") == True)` se déclenchait sur un fait, ou un signal de
+  minuterie, sans `vip`.
+- Un NaN `Decimal` faisait échouer la règle, alors qu'un NaN `float` donnait
+  faux : le résultat dépendait de l'ordre des opérandes de `AND` et `OR`.
+- Les priorités n'étaient pas vérifiées : une priorité chaîne faisait lever
+  `TypeError` à `evaluate()`, un NaN rendait l'ordre indéfini.
+- Une règle dont la condition est vraie sur tout fait (`(a == 1) | AND()`)
+  était indexée sur `a` et jamais évaluée sur un fait sans `a`.
+- `in_("shell")` testait l'appartenance aux caractères de la chaîne.
+- `True == 1` correspondait, et une comparaison entre `Decimal` et `float`
+  dépendait du contexte décimal du thread.
+- `Fact.timestamp` n'était pas vérifié : un horodatage NaN faisait lever
+  `InMemoryFactStore.query()`.
+- Des objets au `__eq__` ou au `__bool__` hostiles pouvaient entrer dans les
+  payloads et les références.
+
+Trouvés pendant la construction de la 0.2, avec des tests de non-régression
+(`tests/test_dsl.py`, `tests/test_engine.py`) :
+- Une condition profonde d'environ 1 000 niveaux faisait lever un
+  `RecursionError` brut à l'enregistrement de sa règle. Une condition de plus
+  de 100 niveaux est désormais refusée dès sa construction avec
+  `InvalidConditionError`.
+- Un store de contextes personnalisé dont `get_latest()` renvoyait le
+  contexte d'une autre entité était accepté sans rien dire, et tout autre
+  objet faisait lever un `AttributeError` brut au moteur.
+  `ContextCorruptionError`, déclarée mais jamais levée, l'est désormais dans
+  les deux cas, et rien n'est enregistré.
+
+### Retiré
+- `EvaluationContext.commit()`, `RuleTrace.duration_ms` et l'encodeur
+  interne `_EngineJSONEncoder` (remplacé par `sinmonto.codec`).
+
 ## [0.1.0] - 2026-12-05
 
 **Licence.** 0.1.0 est publiée sous licence Apache 2.0, comme les
@@ -21,7 +133,9 @@ contribution de code : les bugs et les questions passent par les issues
 signalement privé ([`SECURITY.md`](SECURITY.md)).
 
 Limites connues de cette version, chacune avec le test qui la montre :
-[`docs/fr/core-spec.md`](core-spec.md), section 8.
+section 8 du
+[`docs/fr/core-spec.md`](https://github.com/RuleLabs/sinmonto/blob/d31a827/docs/fr/core-spec.md#8-limites-connues)
+de 0.1.0 (résolues en 0.2.0).
 
 ### Migrer depuis rc6
 
@@ -74,8 +188,8 @@ Une ligne par changement observable : avant, après, ce que fait l'appelant.
   Mettez à jour les comparaisons de texte de messages ou de trace.
 - `RuleTrace.duration_ms` (toujours `Decimal("0")`), les AND/OR chaînés
   imbriqués dans la trace et l'absence de propriété « cascade » sur
-  `Decision` sont inchangés : décisions du gate, documentées en section 8 de
-  `docs/core-spec.md`.
+  `Decision` sont inchangés : décisions du gate, documentées en section 8 du
+  `docs/core-spec.md` de 0.1.0.
 - Documentation : `UTILISATION.md` est remplacé par
   [`docs/usage.md`](../usage.md) ; `docs/core-spec.md` et
   `docs/production.md` sont ajoutés ; les documents internes (constitutions,

@@ -6,8 +6,13 @@
 
 | Version | Supported |
 |---|---|
-| 0.1.x | Yes |
+| 0.2.x | Yes |
+| 0.1.x | No: upgrade to 0.2 with the [migration guide](./docs/migration-0.2.md) |
 | Pre-releases published before 0.1.0 | No |
+
+0.2.0 fixes the findings of the mathematical audit of 0.1.0, listed in the
+[changelog](./CHANGELOG.md). Some of them change what a rule decides, so
+they are fixed in 0.2 only, not in a 0.1.x release.
 
 ## Report a vulnerability
 
@@ -25,7 +30,7 @@ smallest code that reproduces it, and the Python version and platform.
 
 The project has a single maintainer. Reports are handled on a best-effort
 basis, without a guaranteed response time. A confirmed vulnerability is fixed
-in a `0.1.n` release and described in a GitHub security advisory.
+in a `0.2.n` release and described in a GitHub security advisory.
 
 ## Scope
 

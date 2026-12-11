@@ -18,7 +18,7 @@ labels: bug
 ## Environment
 - `sinmonto` version (`sinmonto.__version__`):
 - Python (`python3 --version`):
-- OS / environment (Termux, Linux, macOS...):
+- OS / environment (Linux, macOS, Windows...):
 
 ## Error trace or test output (if relevant)
 Paste the full error trace here, or the output of

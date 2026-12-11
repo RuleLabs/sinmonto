@@ -267,7 +267,9 @@ that are `FALSE`. A rule with `on` is indexed under each of its fact types:
 the candidates of a fact are looked up among the rules of its scope only, so
 the cost of an evaluation follows the number of rules in scope, not the
 number of rules compiled. The candidates of the scope are evaluated by
-decreasing priority, then registration order.
+decreasing priority, then registration order. Only candidates appear in the
+trace: a rule outside the scope of the fact, or left out by the index, has
+no `RuleTrace`.
 
 **Outcomes.** Each candidate gets a `RuleTrace` with `outcome`:
 `"matched"` (`TRUE`: its action ran and its effects, deltas and derived

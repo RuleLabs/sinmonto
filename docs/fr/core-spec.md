@@ -285,7 +285,9 @@ valoir `TRUE` ou `UNKNOWN`, plus certaines qui valent `FALSE`. Une règle avec
 sont cherchées parmi les seules règles de sa portée, si bien que le coût
 d'une évaluation suit le nombre de règles de la portée, pas le nombre de
 règles compilées. Les candidates de la portée sont évaluées par priorité
-décroissante, puis dans l'ordre d'enregistrement.
+décroissante, puis dans l'ordre d'enregistrement. Seules les candidates
+figurent dans la trace : une règle hors de la portée du fait, ou écartée par
+l'index, n'a pas de `RuleTrace`.
 
 **Issues.** Chaque candidate reçoit une `RuleTrace` avec `outcome` :
 `"matched"` (`TRUE` : son action s'est exécutée et ses effets, deltas et

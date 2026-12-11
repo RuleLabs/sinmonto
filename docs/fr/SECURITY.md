@@ -6,8 +6,14 @@
 
 | Version | Prise en charge |
 |---|---|
-| 0.1.x | Oui |
+| 0.2.x | Oui |
+| 0.1.x | Non : passer à la 0.2 avec le [guide de migration](./migration-0.2.md) |
 | Pré-versions publiées avant 0.1.0 | Non |
+
+La 0.2.0 corrige les constats de l'audit mathématique de la 0.1.0, listés
+dans le [changelog](./CHANGELOG.md). Certains changent ce qu'une règle
+décide : ils sont donc corrigés dans la 0.2 seulement, pas dans une version
+0.1.x.
 
 ## Signaler une faille
 
@@ -27,7 +33,7 @@ système.
 
 Le projet a un seul mainteneur. Les signalements sont traités au mieux, sans
 délai de réponse garanti. Une faille confirmée est corrigée dans une version
-`0.1.n` et décrite dans un avis de sécurité GitHub.
+`0.2.n` et décrite dans un avis de sécurité GitHub.
 
 ## Périmètre
 

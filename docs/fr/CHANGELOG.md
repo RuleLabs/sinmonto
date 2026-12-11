@@ -109,7 +109,7 @@ Constats de l'audit mathématique, chacun avec un test de non-régression
   payloads et les références.
 
 Trouvés pendant la construction de la 0.2, avec des tests de non-régression
-(`tests/test_dsl.py`, `tests/test_engine.py`) :
+(`tests/test_dsl.py`, `tests/test_engine.py`, `tests/test_c2_freeze.py`) :
 - Une condition profonde d'environ 1 000 niveaux faisait lever un
   `RecursionError` brut à l'enregistrement de sa règle. Une condition de plus
   de 100 niveaux est désormais refusée dès sa construction avec
@@ -119,6 +119,14 @@ Trouvés pendant la construction de la 0.2, avec des tests de non-régression
   objet faisait lever un `AttributeError` brut au moteur.
   `ContextCorruptionError`, déclarée mais jamais levée, l'est désormais dans
   les deux cas, et rien n'est enregistré.
+- Un ensemble lu dans un payload ou un contexte est gelé, donc hachable : une
+  règle pouvait s'en servir comme clé de mapping ou comme élément d'un
+  ensemble, et le moteur l'enregistrait comme un ensemble. À l'évaluation
+  suivante de l'entité, le dégel du contexte levait un `TypeError` brut
+  (`unhashable type: 'set'`), et `codec.decode()` refusait son encodage :
+  l'entité restait bloquée (la 0.1.0 a le même défaut). À ces places, un
+  ensemble est désormais gelé en `frozenset`, le seul ensemble hachable,
+  comme le format du codec l'exigeait déjà.
 
 ### Retiré
 - `EvaluationContext.commit()`, `RuleTrace.duration_ms` et l'encodeur

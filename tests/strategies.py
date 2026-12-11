@@ -71,11 +71,19 @@ def _is_nan(v) -> bool:
     return False
 
 
+def _frozen_set(items: frozenset):
+    """Un ensemble gelé tel qu'une règle le lit dans un payload ou un contexte
+    (hachable), pour qu'il apparaisse aussi comme clé ou élément d'ensemble."""
+    from sinmonto._values import freeze
+    return freeze(set(items))
+
+
 hashable_values = st.recursive(
     _hashable_leaves(allow_nan=False),
     lambda inner: st.one_of(
         st.tuples(inner, inner),
         st.frozensets(inner, max_size=3),
+        st.frozensets(inner, max_size=3).map(_frozen_set),
         st.lists(inner, max_size=3).map(tuple),
     ),
     max_leaves=6,

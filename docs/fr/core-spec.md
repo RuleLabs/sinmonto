@@ -142,6 +142,11 @@ condition forment un univers fermé.
   sous-classes), gelés sous une forme canonique en lecture seule ; au plus
   100 niveaux de conteneurs imbriqués, mapping de premier niveau d'un payload
   compris.
+- Une clé de mapping et un élément d'ensemble sont des valeurs hachables. Un
+  ensemble gelé (lu dans un payload ou un contexte) est hachable, donc une
+  règle peut l'y placer : à ces places, y compris dans un tuple, il est gelé
+  en `frozenset`, le seul ensemble hachable, et redevient un `frozenset` au
+  dégel. Un mapping ou une liste y sont refusés avec `TypeError`.
 - Toute autre valeur lève `TypeError`, avec le chemin de la valeur fautive ;
   une valeur invalide d'un type admis lève `ValueError` (structure
   cyclique, trop profonde, entier trop grand, `datetime` sans fuseau, NaN

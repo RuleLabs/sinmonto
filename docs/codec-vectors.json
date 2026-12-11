@@ -216,6 +216,16 @@
       "name": "set of tuples",
       "python": "{(2, 'b'), (1, 'a')}",
       "text": "{\"t\":\"set\",\"v\":[{\"t\":\"tuple\",\"v\":[1,\"a\"]},{\"t\":\"tuple\",\"v\":[2,\"b\"]}]}"
+    },
+    {
+      "name": "frozenset as a mapping key",
+      "python": "{frozenset({2, 1}): 'k'}",
+      "text": "{\"t\":\"dict\",\"v\":[[{\"t\":\"frozenset\",\"v\":[1,2]},\"k\"]]}"
+    },
+    {
+      "name": "set of frozensets",
+      "python": "{frozenset({1}), frozenset()}",
+      "text": "{\"t\":\"set\",\"v\":[{\"t\":\"frozenset\",\"v\":[1]},{\"t\":\"frozenset\",\"v\":[]}]}"
     }
   ],
   "invalid": [
@@ -310,6 +320,14 @@
     {
       "name": "unhashable mapping key",
       "text": "{\"t\":\"dict\",\"v\":[[[1],1]]}"
+    },
+    {
+      "name": "set as a mapping key (must be a frozenset)",
+      "text": "{\"t\":\"dict\",\"v\":[[{\"t\":\"set\",\"v\":[1]},1]]}"
+    },
+    {
+      "name": "set as a set element (must be a frozenset)",
+      "text": "{\"t\":\"set\",\"v\":[{\"t\":\"set\",\"v\":[1]}]}"
     },
     {
       "name": "non-ASCII character not escaped",

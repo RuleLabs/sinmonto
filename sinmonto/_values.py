@@ -219,11 +219,15 @@ def _freeze(v: Any, where: str, path: set[int], depth: int, hashed: bool) -> Any
     if t is datetime:
         return _instant(v, where)
     if t is _FrozenMap or t is _FrozenList or t is _FrozenSet:
-        if depth + _height(v) > MAX_DEPTH:
-            raise ValueError(f"{where}: {_TOO_DEEP}")
-        if hashed and t is not _FrozenSet:
-            raise TypeError(f"{where}: unhashable {_kind(t)} used as a set element or a key")
-        return v
+        if not hashed:
+            if depth + _height(v) > MAX_DEPTH:
+                raise ValueError(f"{where}: {_TOO_DEEP}")
+            return v
+        # Clé de mapping ou élément d'ensemble : un mapping ou une liste gelés
+        # sont refusés plus bas ; un ensemble gelé (_FrozenSet, lu dans un
+        # payload ou un contexte) y devient un frozenset, la seule forme
+        # d'ensemble hachable une fois dégelée : gardé tel quel, le contexte
+        # ne pourrait plus être ni dégelé ni décodé.
     if t is dict:  # types exacts les plus courants : sans test d'ABC
         is_map, is_list, is_tuple, is_set, is_fset = True, False, False, False, False
     elif t is list:
@@ -277,6 +281,11 @@ def _freeze(v: Any, where: str, path: set[int], depth: int, hashed: bool) -> Any
 
 
 def _kind(t: type) -> str:
+    """Nom d'un type de conteneur pour les messages (jamais un nom privé)."""
+    if t is _FrozenMap:
+        return "mapping"
+    if t is _FrozenList:
+        return "list"
     return t.__name__
 
 

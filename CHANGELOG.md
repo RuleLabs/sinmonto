@@ -102,7 +102,7 @@ Findings of the mathematical audit, each with a regression test
   references.
 
 Found while building 0.2, with regression tests (`tests/test_dsl.py`,
-`tests/test_engine.py`):
+`tests/test_engine.py`, `tests/test_c2_freeze.py`):
 - A condition about 1,000 levels deep made the registration of its rule
   raise a raw `RecursionError`. A condition deeper than 100 levels is now
   refused at construction with `InvalidConditionError`.
@@ -110,6 +110,13 @@ Found while building 0.2, with regression tests (`tests/test_dsl.py`,
   another entity was accepted silently, and any other object made the engine
   raise a raw `AttributeError`. `ContextCorruptionError`, declared but never
   raised, is now raised in both cases, and nothing is saved.
+- A set read from a payload or a context is frozen, hence hashable: a rule
+  could use it as a mapping key or as an element of a set, and the engine
+  saved it as a set. At the next evaluation of the entity, thawing the
+  context raised a raw `TypeError` (`unhashable type: 'set'`), and
+  `codec.decode()` refused its encoding: the entity stayed blocked (0.1.0
+  has the same defect). In those positions a set is now frozen as a
+  `frozenset`, the only hashable set, as the codec format already required.
 
 ### Removed
 - `EvaluationContext.commit()`, `RuleTrace.duration_ms` and the internal

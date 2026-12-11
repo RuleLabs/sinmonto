@@ -205,3 +205,86 @@ def test_c5_codec_roundtrip_of_payloads_and_contexts() -> None:
     assert '{"t":"uuid","v":"00000000-0000-0000-0000-000000000007"}' in text
     # asdict reste utilisable : les conteneurs gelés se reconstruisent.
     assert dataclasses.asdict(effect)["payload"] == payload
+
+
+# --- Ensemble gelé réutilisé comme clé ou élément (trouvé pendant la 0.2) -----
+#
+# Un ensemble d'un payload est gelé en ensemble immuable, donc hachable : une
+# règle peut s'en servir comme clé de mapping ou comme élément d'un ensemble.
+# Avant la correction, il gardait sa nature d'ensemble à cette place : le
+# dégel du contexte, à l'évaluation suivante, levait un TypeError brut
+# (« unhashable type: 'set' ») et decode() refusait son encodage. L'entité
+# restait bloquée. Il devient désormais un frozenset (seul ensemble hachable).
+
+_REUSES = {
+    "mapping key": lambda s: {s: 1},
+    "set element": lambda s: {s},
+    "frozenset element": lambda s: frozenset({s}),
+    "inside a tuple in a set": lambda s: {(1, s)},
+    "inside a tuple used as a key": lambda s: {(1, s): 2},
+}
+
+
+def test_frozen_set_reused_as_key_or_element_becomes_a_frozenset() -> None:
+    frozen = Fact(_nid(), "e", "t", {"s": {1, 2}}, TS).payload["s"]
+    assert isinstance(frozen, frozenset) and type(frozen) is not frozenset
+    for name, make in _REUSES.items():
+        value = make(frozen)
+        text = codec.encode(value)
+        assert '"t":"set","v":[1,2]' not in text, name
+        assert '{"t":"frozenset","v":[1,2]}' in text, name
+        back = codec.decode(text)
+        assert codec.encode(back) == text, name
+        assert back == value, name
+
+
+def test_frozen_set_reused_as_key_or_element_survives_the_next_evaluation() -> None:
+    for name, make in _REUSES.items():
+        engine = _engine_with(lambda ctx, f, make=make: {"v": make(f.payload["k"])})
+        for i in (1, 2, 3):
+            decision = engine.evaluate(_signal({"k": {"a", "b"}}))
+            assert not decision.has_errors, (name, i)
+            assert decision.context_version == i, (name, i)
+        context = engine._context_store.get_latest("e1")
+        assert codec.decode(codec.encode(context.values)) == context.values, name
+
+
+def test_a_set_where_a_hashable_value_is_required_is_still_refused() -> None:
+    # Un set Python ordinaire, même rendu hachable par une sous-classe, reste
+    # refusé comme clé ou élément : seul un ensemble gelé devient frozenset.
+    class HashableSet(set):
+        __hash__ = object.__hash__
+
+    try:
+        codec.encode({HashableSet({1}): 1})
+    except TypeError as exc:
+        assert "used as a set element or a key" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("a set used as a key must be refused")
+
+    # Un mapping ou une liste gelés comme clé (un Mapping quelconque peut en
+    # produire) : refusés, avec un message qui ne nomme aucun type privé.
+    from collections.abc import Mapping
+
+    class Pairs(Mapping):
+        def __init__(self, key):
+            self._key = key
+
+        def __getitem__(self, key):
+            return 1
+
+        def __iter__(self):
+            return iter([self._key])
+
+        def __len__(self):
+            return 1
+
+    frozen = Fact(_nid(), "e", "t", {"m": {"a": 1}, "l": [1]}, TS).payload
+    for key, kind in ((frozen["m"], "mapping"), (frozen["l"], "list")):
+        try:
+            codec.encode(Pairs(key))
+        except TypeError as exc:
+            assert f"unhashable {kind} used as a set element or a key" in str(exc), exc
+            assert "_Frozen" not in str(exc)
+        else:  # pragma: no cover
+            raise AssertionError("an unhashable key must be refused")

@@ -136,6 +136,11 @@ closed universe.
 - Containers: any `Mapping`, `list`, `tuple`, `set`, `frozenset` (and their
   subclasses), frozen into a canonical read-only form; at most 100 levels of
   nested containers, a top-level payload mapping included.
+- A mapping key and a set element are hashable values. A frozen set (read
+  from a payload or a context) is hashable, so a rule can use it there: in
+  those positions, also inside a tuple, it is frozen as a `frozenset`, the
+  only hashable set, and thaws back to a `frozenset`. A mapping or a list is
+  refused there with `TypeError`.
 - Anything else raises `TypeError`, with the path of the faulty value; an
   invalid value of a supported type raises `ValueError` (cyclic structure,
   too deep, integer too large, naive `datetime`, NaN as a set element or a

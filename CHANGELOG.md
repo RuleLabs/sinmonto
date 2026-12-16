@@ -12,7 +12,7 @@ leads) is kept in the integration log of the internal repository; it is not
 distributed with the public repository. This file is deliberately kept
 readable in a few minutes.
 
-## [0.2.0] - 2026-12-11
+## [0.2.0] - 2026-12-16
 
 0.2.0 follows a mathematical audit of the Core (2026-12-11). It changes the
 meaning of conditions, the accepted values, the shape of traces and the way

@@ -12,7 +12,7 @@ les fausses pistes — est conservé dans le journal d'intégration du dépôt i
 il n'est pas distribué avec le dépôt public. Ce fichier-ci reste volontairement
 lisible en quelques minutes.
 
-## [0.2.0] - 2026-12-11
+## [0.2.0] - 2026-12-16
 
 0.2.0 fait suite à un audit mathématique du Core (2026-12-11). Elle change
 le sens des conditions, les valeurs admises, la forme des traces et la façon

@@ -134,6 +134,11 @@ Trouvés pendant la construction de la 0.2, avec des tests de non-régression
   `codec.decode()` refusait un texte canonique valide. Les décimaux sont
   désormais écrits à travers un contexte fixe
   (`tests/test_a3_determinism.py`).
+- La trace d'un `Evaluable` personnalisé (pas une `Rule`) n'était vérifiée
+  qu'à sa racine : un nœud en dessous pouvait contenir un objet hors de
+  l'univers des valeurs, ce qui faisait échouer tout encodeur de la trace
+  (constaté en écrivant la sortie de `sinmonto-cli`). Chaque nœud est
+  désormais vérifié et sa valeur gelée.
 
 ### Retiré
 - `EvaluationContext.commit()`, `RuleTrace.duration_ms` et l'encodeur

@@ -119,7 +119,11 @@ per fact type (section 5).
   and `evaluate(ctx, fact) -> EvaluationResult(truth, effects,
   derived_signals, context_delta, condition_trace)`. The engine checks the
   result: `truth` is a `Truth`, a non-`TRUE` result carries no effect,
-  derived signal or delta, and the trace (if any) agrees with `truth`.
+  derived signal or delta, and the trace (if any) agrees with `truth` and
+  is checked node by node: `ConditionTrace` nodes (at most 100 levels) of a
+  documented kind, `str` texts, `Truth` values, and actual values of the
+  universe, frozen as for a built-in `Rule`. A violation is an error of the
+  rule (`InvalidEffectError`), handled by `rule_error_policy`.
 
 Rule actions must be deterministic and free of external effects: return an
 `Effect` and execute it in a separate component. Actions are trusted code

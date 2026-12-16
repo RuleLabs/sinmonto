@@ -169,3 +169,62 @@ def test_a7_custom_rule_trace_must_agree_with_its_truth() -> None:
     decision = engine.evaluate(_signal({"a": 1}))
     (trace,) = decision.trace.rule_traces
     assert trace.outcome == "error" and "InvalidEffectError" in trace.error, trace
+
+
+def test_a7_custom_rule_trace_is_checked_node_by_node_and_frozen() -> None:
+    """A custom Evaluable's trace is checked below its root too, and its
+    values are frozen like those of a built-in Rule (found while writing the
+    sinmonto-cli output: an object in a child node broke its encoding)."""
+    from sinmonto import ConditionTrace, EvaluationResult
+
+    class Custom:
+        rule_id = "custom"
+        priority = 0
+        condition = None
+
+        def __init__(self, tree):
+            self.tree = tree
+
+        def evaluate(self, ctx, fact):
+            return EvaluationResult(Truth.FALSE, (), (), {}, self.tree)
+
+    def leaf(**changes):
+        fields = {"kind": "field", "description": "x", "truth": Truth.FALSE,
+                  "actual_value": None, "children": (), "detail": None}
+        fields.update(changes)
+        return ConditionTrace(**fields)
+
+    bad = {
+        "object value": leaf(actual_value=object()),
+        "unknown kind": leaf(kind="custom"),
+        "description": leaf(description=3),
+        "detail": leaf(detail=b"x"),
+        "children list": leaf(children=[leaf()]),
+        "child not a trace": leaf(children=("x",)),
+    }
+    for label, child in bad.items():
+        root = ConditionTrace("and", "root", Truth.FALSE, None, (child,))
+        decision = _engine(Custom(root)).evaluate(_signal({"a": 1}))
+        (trace,) = decision.trace.rule_traces
+        assert trace.outcome == "error" and "InvalidEffectError" in trace.error, label
+
+    deep = leaf()
+    for _ in range(100):
+        deep = ConditionTrace("not", "not", Truth.FALSE, None, (deep,))
+    (trace,) = _engine(Custom(deep)).evaluate(_signal({"a": 1})).trace.rule_traces
+    assert trace.outcome == "error" and "levels" in trace.error
+
+    value = {"k": [1, {"s"}]}
+    root = ConditionTrace("and", "root", Truth.FALSE, None, (leaf(actual_value=value),))
+    (trace,) = _engine(Custom(root)).evaluate(_signal({"a": 1})).trace.rule_traces
+    assert trace.outcome == "not_matched"
+    read = trace.condition_tree.children[0].actual_value
+    assert read == {"k": [1, {"s"}]}
+    value["k"].append(2)  # the caller keeps a free object
+    assert read == {"k": [1, {"s"}]}
+    try:
+        read["k"].append(3)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("the trace value is not frozen")

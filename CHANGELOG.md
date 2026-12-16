@@ -123,6 +123,10 @@ Found while building 0.2, with regression tests (`tests/test_dsl.py`,
   the trace descriptions then changed for identical inputs, and
   `codec.decode()` refused a valid canonical text. Decimals are now written
   through a fixed context (`tests/test_a3_determinism.py`).
+- The trace of a custom `Evaluable` (not a `Rule`) was checked at its root
+  only: a node below it could hold an object outside the value universe,
+  which made any encoder of the trace fail (found while writing the
+  `sinmonto-cli` output). Every node is now checked and its value frozen.
 
 ### Removed
 - `EvaluationContext.commit()`, `RuleTrace.duration_ms` and the internal

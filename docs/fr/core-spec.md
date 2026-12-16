@@ -124,7 +124,11 @@ plus un par type de fait (section 5).
   effects, derived_signals, context_delta, condition_trace)`. Le moteur
   vérifie le résultat : `truth` est un `Truth`, un résultat qui n'est pas
   `TRUE` ne porte ni effet, ni signal dérivé, ni delta, et la trace
-  (éventuelle) s'accorde avec `truth`.
+  (éventuelle) s'accorde avec `truth` et est vérifiée nœud par nœud : des
+  nœuds `ConditionTrace` (100 niveaux au plus) d'un genre documenté, des
+  textes `str`, des valeurs `Truth`, et des valeurs lues de l'univers, gelées
+  comme pour une `Rule` intégrée. Une violation est une erreur de la règle
+  (`InvalidEffectError`), traitée selon `rule_error_policy`.
 
 Les actions doivent être déterministes et sans effet externe : renvoyer un
 `Effect` et l'exécuter dans un composant séparé. Les actions sont du code de

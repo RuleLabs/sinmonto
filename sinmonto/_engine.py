@@ -32,6 +32,7 @@ from ._context import (
 )
 from ._core import Clock, Decision, Effect, EvaluationResult, Fact, ManualClock, Signal
 from ._dsl import (
+    MAX_CONDITION_DEPTH,
     CompositeCondition,
     FieldCondition,
     Rule,
@@ -215,6 +216,46 @@ def _changed_keys(before: Mapping[Any, Any], after: Mapping[Any, Any]) -> list[A
         if k not in before or codec._encode_frozen(before[k]) != codec._encode_frozen(v):
             changed.append(k)
     return changed
+
+
+_TRACE_KINDS = frozenset({"field", "and", "or", "not", "none"})
+
+
+def _checked_trace(rule_id: str, tree: ConditionTrace) -> ConditionTrace:
+    """The condition trace of a custom Evaluable, checked node by node and
+    rebuilt with frozen values: like the trace of a built-in Rule, it holds
+    only ConditionTrace nodes (at most MAX_CONDITION_DEPTH levels) of a known
+    kind, with str texts, Truth values and values of the universe."""
+
+    def check(node: Any, depth: int) -> ConditionTrace:
+        where = f"rule {rule_id!r}: condition trace"
+        if not isinstance(node, ConditionTrace):
+            raise InvalidEffectError(
+                f"{where}: a node is a {type(node).__name__}, not a ConditionTrace")
+        if depth > MAX_CONDITION_DEPTH:
+            raise InvalidEffectError(
+                f"{where}: more than {MAX_CONDITION_DEPTH} levels")
+        if type(node.kind) is not str or node.kind not in _TRACE_KINDS:
+            raise InvalidEffectError(
+                f"{where}: kind must be one of {', '.join(sorted(_TRACE_KINDS))}; "
+                f"got {node.kind!r}")
+        if type(node.description) is not str:
+            raise InvalidEffectError(f"{where}: description must be a str")
+        if not isinstance(node.truth, Truth):
+            raise InvalidEffectError(f"{where}: truth must be a Truth")
+        if node.detail is not None and type(node.detail) is not str:
+            raise InvalidEffectError(f"{where}: detail must be a str or None")
+        if not isinstance(node.children, tuple):
+            raise InvalidEffectError(f"{where}: children must be a tuple")
+        try:
+            value = freeze(node.actual_value, f"{where} actual_value")
+        except (TypeError, ValueError) as exc:
+            raise InvalidEffectError(str(exc)) from None
+        children = tuple(check(child, depth + 1) for child in node.children)
+        return ConditionTrace(node.kind, node.description, node.truth, value,
+                              children, node.detail)
+
+    return check(tree, 1)
 
 
 class DecisionEngine:
@@ -600,6 +641,7 @@ class DecisionEngine:
                     f"rule {info.rule_id!r}: the condition trace says {tree.truth.value} "
                     f"but the result says {truth.value}"
                 )
+            result.condition_trace = _checked_trace(info.rule_id, tree)
         if truth is not Truth.TRUE:
             if result.effects or result.derived_signals or result.context_delta:
                 raise InvalidEffectError(
